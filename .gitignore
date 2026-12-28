@@ -1,0 +1,22 @@
+# Secrets & local configuration
+.env
+.env.local
+*.env
+
+# Runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Build artifacts
+bin/
+photo-vault
+photo-vault-*
+*.test
+coverage.out
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/

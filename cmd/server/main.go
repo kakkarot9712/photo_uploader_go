@@ -1,0 +1,241 @@
+// Command server runs the Photo Vault HTTP backend and provides a helper
+// subcommand (`hash-password`) to generate Argon2id password hashes.
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/term"
+
+	"photo-vault/internal/auth"
+	"photo-vault/internal/config"
+	"photo-vault/internal/gallery"
+	"photo-vault/internal/handler"
+	"photo-vault/internal/server"
+	"photo-vault/internal/storage"
+	"photo-vault/internal/store"
+	"photo-vault/internal/upload"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "hash-password" {
+		if err := runHashPassword(); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if err := runServer(); err != nil {
+		fmt.Fprintf(os.Stderr, "fatal: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runHashPassword() error {
+	var password string
+	if term.IsTerminal(int(os.Stdin.Fd())) {
+		fmt.Fprint(os.Stderr, "Enter administrator password: ")
+		pwBytes, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return fmt.Errorf("read password: %w", err)
+		}
+		password = string(pwBytes)
+	} else {
+		scanner := bufio.NewScanner(os.Stdin)
+		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				return err
+			}
+			return errors.New("no password provided on stdin")
+		}
+		password = strings.TrimRight(scanner.Text(), "\r\n")
+	}
+	if len(password) < 8 {
+		return errors.New("password must be at least 8 characters")
+	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		return err
+	}
+	fmt.Println(hash)
+	return nil
+}
+
+func runServer() error {
+	// Load local .env if present without overriding explicit environment variables.
+	if err := config.LoadDotEnv(".env"); err != nil {
+		return err
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: cfg.LogLevel,
+	}))
+	slog.SetDefault(logger)
+
+	logger.Info("starting photo-vault backend", slog.Any("config", cfg))
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	dbPath := filepath.Join(cfg.DataDir, "photo-vault.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			logger.Error("failed to close database", slog.String("error", err.Error()))
+		}
+	}()
+
+	r2Store, err := storage.NewR2Store(ctx, storage.R2Config{
+		AccountID:       cfg.R2AccountID,
+		AccessKeyID:     cfg.R2AccessKeyID,
+		SecretAccessKey: cfg.R2SecretAccessKey,
+		BucketName:      cfg.R2BucketName,
+		Region:          cfg.R2Region,
+		Prefix:          cfg.R2Prefix,
+		RequestTimeout:  cfg.HTTPRequestTimeout,
+	})
+	if err != nil {
+		return fmt.Errorf("init R2 store: %w", err)
+	}
+
+	rcloneClient := gallery.NewRcloneClient(gallery.RcloneConfig{
+		BaseURL:   cfg.RcloneRCURL,
+		Username:  cfg.RcloneRCUsername,
+		Password:  cfg.RcloneRCPassword,
+		MountPath: cfg.RcloneMountPath,
+		R2Prefix:  cfg.R2Prefix,
+		Timeout:   cfg.HTTPRequestTimeout,
+	})
+
+	immichClient := gallery.NewImmichClient(gallery.ImmichConfig{
+		BaseURL:   cfg.ImmichURL,
+		APIKey:    cfg.ImmichAPIKey,
+		LibraryID: cfg.ImmichLibraryID,
+		Timeout:   cfg.HTTPRequestTimeout,
+	})
+
+	syncWorker := gallery.NewWorker(st, rcloneClient, immichClient, logger, cfg.GalleryScanDebounce)
+	if err := syncWorker.Start(ctx); err != nil {
+		return fmt.Errorf("start gallery sync worker: %w", err)
+	}
+
+	authSvc := auth.NewService(st, cfg.AdminUsername, cfg.AdminPasswordHash, cfg.SessionSecret, cfg.SessionTTL)
+	loginLimiter := auth.NewLoginRateLimiter(5, 15*time.Minute)
+
+	uploadSvc := upload.NewService(st, r2Store, syncWorker, logger, upload.Config{
+		MaxUploadSizeBytes: cfg.MaxUploadSizeBytes(),
+		MaxBatchSize:       cfg.MaxBatchSize,
+		MaxStorageBytes:    cfg.MaxStorageBytes(),
+		PresignedURLTTL:    cfg.PresignedURLTTL,
+		AllowedMIMETypes:   cfg.AllowedMIMETypes,
+		UsageCacheTTL:      cfg.StorageUsageCacheTTL,
+	})
+
+	// Lightweight background reconciliation for expired pending uploads & sessions.
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		reconcile := func() {
+			rCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			if n, err := uploadSvc.ReconcileExpired(rCtx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn("expired upload reconciliation error", slog.String("error", err.Error()))
+			} else if n > 0 {
+				logger.Info("reconciled expired uploads", slog.Int("count", n))
+			}
+			_, _ = st.CleanupExpiredSessions(rCtx, time.Now().UTC())
+		}
+		reconcile()
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				reconcile()
+			}
+		}
+	}()
+
+	httpHandler := server.NewHandler(server.Dependencies{
+		Logger:  logger,
+		AuthSvc: authSvc,
+		Auth:    handler.NewAuthHandler(authSvc, loginLimiter, cfg.CookieSecure, cfg.TrustProxyHeaders, logger),
+		Uploads: handler.NewUploadHandler(uploadSvc, logger),
+		Photos:  handler.NewPhotoHandler(r2Store, uploadSvc, syncWorker, cfg.PresignedURLTTL, logger),
+		Storage: handler.NewStorageHandler(uploadSvc, logger),
+		Gallery: handler.NewGalleryHandler(syncWorker, logger),
+		Health: handler.NewHealthHandler(
+			func(c context.Context) error {
+				_, err := st.GetGallerySyncState(c)
+				return err
+			},
+			r2Store.CheckConnectivity,
+			2*time.Minute,
+		),
+	})
+
+	httpServer := &http.Server{
+		Addr:              cfg.Address(),
+		Handler:           httpHandler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       cfg.HTTPRequestTimeout,
+		WriteTimeout:      cfg.HTTPRequestTimeout,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("http server listening", slog.String("addr", cfg.Address()))
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return fmt.Errorf("http server error: %w", err)
+		}
+	case <-ctx.Done():
+		logger.Info("shutdown signal received; draining connections")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		logger.Error("http server graceful shutdown error", slog.String("error", err.Error()))
+	}
+	syncWorker.Stop(shutdownCtx)
+	select {
+	case <-reconcileDone:
+	case <-shutdownCtx.Done():
+	}
+
+	logger.Info("photo-vault shutdown complete")
+	return nil
+}

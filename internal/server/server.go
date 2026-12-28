@@ -1,0 +1,90 @@
+// Package server assembles the HTTP router, middleware stack, and embedded static file handler.
+package server
+
+import (
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"photo-vault/internal/auth"
+	"photo-vault/internal/handler"
+	"photo-vault/internal/middleware"
+	"photo-vault/web"
+)
+
+const maxJSONBodyBytes = 1 << 20 // 1 MiB
+
+// Dependencies holds the handlers and services wired into the HTTP server.
+type Dependencies struct {
+	Logger  *slog.Logger
+	AuthSvc *auth.Service
+
+	Auth    *handler.AuthHandler
+	Uploads *handler.UploadHandler
+	Photos  *handler.PhotoHandler
+	Storage *handler.StorageHandler
+	Gallery *handler.GalleryHandler
+	Health  *handler.HealthHandler
+}
+
+// NewHandler constructs the root http.Handler with all routes and middleware applied.
+func NewHandler(deps Dependencies) http.Handler {
+	mux := http.NewServeMux()
+	requireAuth := middleware.RequireAuth(deps.AuthSvc)
+
+	// Health checks (lightweight, unauthenticated)
+	mux.HandleFunc("GET /healthz", deps.Health.Healthz)
+	mux.HandleFunc("GET /readyz", deps.Health.Readyz)
+
+	// Authentication
+	mux.HandleFunc("POST /api/v1/auth/login", deps.Auth.Login)
+	mux.HandleFunc("GET /api/v1/auth/session", deps.Auth.Session)
+	mux.Handle("POST /api/v1/auth/logout", requireAuth(http.HandlerFunc(deps.Auth.Logout)))
+
+	// Upload management (authenticated + CSRF on state-changing routes)
+	mux.Handle("POST /api/v1/uploads/batches", requireAuth(http.HandlerFunc(deps.Uploads.CreateBatch)))
+	mux.Handle("GET /api/v1/uploads/batches/{batchId}", requireAuth(http.HandlerFunc(deps.Uploads.GetBatch)))
+	mux.Handle("POST /api/v1/uploads/batches/{batchId}/complete", requireAuth(http.HandlerFunc(deps.Uploads.CompleteBatch)))
+	mux.Handle("DELETE /api/v1/uploads/batches/{batchId}", requireAuth(http.HandlerFunc(deps.Uploads.DeleteBatch)))
+
+	// Photo management
+	mux.Handle("GET /api/v1/photos", requireAuth(http.HandlerFunc(deps.Photos.List)))
+	mux.Handle("GET /api/v1/photos/{photoId}", requireAuth(http.HandlerFunc(deps.Photos.Get)))
+	mux.Handle("GET /api/v1/photos/{photoId}/download", requireAuth(http.HandlerFunc(deps.Photos.Download)))
+	mux.Handle("DELETE /api/v1/photos/{photoId}", requireAuth(http.HandlerFunc(deps.Photos.Delete)))
+
+	// Storage management
+	mux.Handle("GET /api/v1/storage/usage", requireAuth(http.HandlerFunc(deps.Storage.Usage)))
+
+	// Gallery synchronization
+	mux.Handle("POST /api/v1/gallery/scan", requireAuth(http.HandlerFunc(deps.Gallery.Scan)))
+	mux.Handle("GET /api/v1/gallery/status", requireAuth(http.HandlerFunc(deps.Gallery.Status)))
+
+	// Unknown /api/ routes return JSON 404 rather than falling through to static HTML.
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"endpoint not found"}}` + "\n"))
+	})
+
+	// Embedded static frontend files
+	staticSub, err := fs.Sub(web.Files, ".")
+	if err == nil {
+		fileServer := http.FileServer(http.FS(staticSub))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ".go") {
+				http.NotFound(w, r)
+				return
+			}
+			fileServer.ServeHTTP(w, r)
+		})
+	}
+
+	var h http.Handler = mux
+	h = middleware.MaxBodySize(maxJSONBodyBytes)(h)
+	h = middleware.SecurityHeaders(h)
+	h = middleware.RequestLogger(deps.Logger)(h)
+	h = middleware.Recoverer(deps.Logger)(h)
+	return h
+}

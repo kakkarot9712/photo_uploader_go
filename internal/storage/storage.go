@@ -1,0 +1,332 @@
+// Package storage defines the object storage interface, prefix isolation rules,
+// filename sanitization, safe photo ID encoding, and image magic-byte checks.
+package storage
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"path"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/google/uuid"
+)
+
+// ErrNotFound indicates the requested object does not exist in storage.
+var ErrNotFound = errors.New("object not found")
+
+// ErrInvalidKey indicates an object key violated prefix or path-safety rules.
+var ErrInvalidKey = errors.New("invalid object key")
+
+// ErrInvalidFilename indicates a client-supplied filename failed validation.
+var ErrInvalidFilename = errors.New("invalid filename")
+
+// ErrInvalidSignature indicates the uploaded object's header bytes do not match its declared image format.
+var ErrInvalidSignature = errors.New("invalid image signature")
+
+// ObjectInfo holds metadata for a stored object.
+type ObjectInfo struct {
+	Key          string
+	Size         int64
+	ETag         string
+	ContentType  string
+	LastModified time.Time
+}
+
+// PresignedRequest describes a presigned HTTP request returned to the browser.
+type PresignedRequest struct {
+	URL       string
+	Method    string
+	Headers   map[string]string
+	ExpiresAt time.Time
+}
+
+// ListPage represents a single paginated listing result from object storage.
+type ListPage struct {
+	Objects               []ObjectInfo
+	NextContinuationToken string
+	IsTruncated           bool
+}
+
+// UsageStats summarizes total storage consumption under the configured prefix.
+type UsageStats struct {
+	TotalBytes  int64
+	ObjectCount int64
+}
+
+// Store abstracts all object storage operations required by Photo Vault.
+type Store interface {
+	Prefix() string
+	PresignPut(ctx context.Context, key, contentType string, ttl time.Duration) (*PresignedRequest, error)
+	PresignGet(ctx context.Context, key, downloadFilename string, ttl time.Duration) (*PresignedRequest, error)
+	HeadObject(ctx context.Context, key string) (*ObjectInfo, error)
+	GetObjectRange(ctx context.Context, key string, start, end int64) ([]byte, error)
+	ListObjects(ctx context.Context, continuationToken string, maxKeys int32) (*ListPage, error)
+	DeleteObject(ctx context.Context, key string) error
+	CalculateUsage(ctx context.Context) (*UsageStats, error)
+	CheckConnectivity(ctx context.Context) error
+}
+
+var (
+	unsafeFilenameChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	multiDash           = regexp.MustCompile(`-+`)
+	allowedExtByMIME    = map[string][]string{
+		"image/jpeg": {".jpg", ".jpeg", ".jpe"},
+		"image/png":  {".png"},
+		"image/webp": {".webp"},
+		"image/heic": {".heic"},
+		"image/heif": {".heif", ".hif"},
+		"image/gif":  {".gif"},
+		"image/avif": {".avif"},
+		"image/tiff": {".tif", ".tiff"},
+	}
+	defaultExtByMIME = map[string]string{
+		"image/jpeg": ".jpg",
+		"image/png":  ".png",
+		"image/webp": ".webp",
+		"image/heic": ".heic",
+		"image/heif": ".heif",
+		"image/gif":  ".gif",
+		"image/avif": ".avif",
+		"image/tiff": ".tiff",
+	}
+)
+
+const maxSanitizedFilenameLen = 120
+
+// NormalizePrefix ensures a storage prefix has no leading slash, ends with a single slash,
+// and contains no path traversal segments.
+func NormalizePrefix(raw string) (string, error) {
+	p := strings.TrimLeft(strings.TrimSpace(raw), "/")
+	if p == "" || strings.Contains(p, "\\") || strings.ContainsRune(p, 0) {
+		return "", ErrInvalidKey
+	}
+	for _, seg := range strings.Split(strings.TrimRight(p, "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("%w: invalid prefix segment %q", ErrInvalidKey, seg)
+		}
+	}
+	cleaned := path.Clean(p)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
+		return "", ErrInvalidKey
+	}
+	return cleaned + "/", nil
+}
+
+// ValidateKey ensures key is strictly inside prefix with no traversal segments.
+func ValidateKey(prefix, key string) error {
+	if prefix == "" || key == "" {
+		return ErrInvalidKey
+	}
+	if strings.Contains(key, "\\") || strings.ContainsRune(key, 0) || strings.HasPrefix(key, "/") {
+		return ErrInvalidKey
+	}
+	if !strings.HasPrefix(key, prefix) || len(key) <= len(prefix) {
+		return fmt.Errorf("%w: key outside allowed prefix", ErrInvalidKey)
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("%w: invalid path segment", ErrInvalidKey)
+		}
+	}
+	if path.Clean(key) != key {
+		return fmt.Errorf("%w: non-canonical key", ErrInvalidKey)
+	}
+	return nil
+}
+
+// SanitizeFilename validates and sanitizes an uploaded filename, rejecting path traversal
+// and preserving the original file extension.
+func SanitizeFilename(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: filename is empty", ErrInvalidFilename)
+	}
+	if strings.ContainsAny(trimmed, "/\\") || strings.Contains(trimmed, "..") || strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("%w: path traversal or separators are not allowed", ErrInvalidFilename)
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("%w: control characters are not allowed", ErrInvalidFilename)
+		}
+	}
+
+	ext := strings.ToLower(path.Ext(trimmed))
+	stem := strings.TrimSuffix(trimmed, path.Ext(trimmed))
+	if ext != "" {
+		ext = unsafeFilenameChars.ReplaceAllString(ext, "")
+		if !strings.HasPrefix(ext, ".") || len(ext) > 10 {
+			ext = ""
+		}
+	}
+
+	stem = unsafeFilenameChars.ReplaceAllString(stem, "-")
+	stem = multiDash.ReplaceAllString(stem, "-")
+	stem = strings.Trim(stem, ".-")
+	if stem == "" {
+		stem = "photo"
+	}
+
+	maxStemLen := maxSanitizedFilenameLen - len(ext)
+	if maxStemLen < 1 {
+		maxStemLen = 1
+	}
+	if len(stem) > maxStemLen {
+		stem = strings.TrimRight(stem[:maxStemLen], ".-")
+		if stem == "" {
+			stem = "photo"
+		}
+	}
+
+	return stem + ext, nil
+}
+
+// ValidateExtensionForMIME ensures that if a filename includes an extension and the MIME type
+// is known, the extension is compatible with that MIME type.
+func ValidateExtensionForMIME(filename, mimeType string) error {
+	allowed, ok := allowedExtByMIME[strings.ToLower(mimeType)]
+	if !ok {
+		return nil
+	}
+	ext := strings.ToLower(path.Ext(filename))
+	if ext == "" {
+		return nil
+	}
+	for _, a := range allowed {
+		if ext == a {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: extension %q does not match content type %q", ErrInvalidFilename, ext, mimeType)
+}
+
+// GenerateObjectKey creates a collision-resistant object key scoped under prefix:
+// <prefix>YYYY/MM/<uuid>-<sanitized-filename>
+func GenerateObjectKey(prefix, rawFilename, mimeType string, now time.Time) (string, error) {
+	normPrefix, err := NormalizePrefix(prefix)
+	if err != nil {
+		return "", err
+	}
+	sanitized, err := SanitizeFilename(rawFilename)
+	if err != nil {
+		return "", err
+	}
+	if path.Ext(sanitized) == "" {
+		if ext, ok := defaultExtByMIME[strings.ToLower(mimeType)]; ok {
+			sanitized += ext
+		}
+	}
+	t := now.UTC()
+	id := uuid.NewString()
+	key := fmt.Sprintf("%s%04d/%02d/%s-%s", normPrefix, t.Year(), t.Month(), id, sanitized)
+	if err := ValidateKey(normPrefix, key); err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+// EncodePhotoID creates a URL-safe, stateless identifier for an object key under prefix.
+func EncodePhotoID(prefix, objectKey string) (string, error) {
+	if err := ValidateKey(prefix, objectKey); err != nil {
+		return "", err
+	}
+	rel := strings.TrimPrefix(objectKey, prefix)
+	return base64.RawURLEncoding.EncodeToString([]byte(rel)), nil
+}
+
+// DecodePhotoID decodes a photo ID back into a validated full object key under prefix.
+func DecodePhotoID(prefix, photoID string) (string, error) {
+	if photoID == "" || len(photoID) > 1024 {
+		return "", ErrInvalidKey
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(photoID)
+	if err != nil {
+		return "", fmt.Errorf("%w: malformed photo id", ErrInvalidKey)
+	}
+	rel := string(raw)
+	if strings.HasPrefix(rel, "/") || strings.Contains(rel, "\\") || strings.ContainsRune(rel, 0) {
+		return "", ErrInvalidKey
+	}
+	full := prefix + rel
+	if err := ValidateKey(prefix, full); err != nil {
+		return "", err
+	}
+	return full, nil
+}
+
+// ValidateMagicBytes checks the leading bytes of an uploaded object against the expected
+// binary signature for the declared image MIME type.
+func ValidateMagicBytes(mimeType string, head []byte) error {
+	mt := strings.ToLower(strings.TrimSpace(mimeType))
+	switch mt {
+	case "image/jpeg":
+		if len(head) >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+			return nil
+		}
+		return fmt.Errorf("%w: expected JPEG header", ErrInvalidSignature)
+	case "image/png":
+		pngSig := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
+		if len(head) >= len(pngSig) && bytes.Equal(head[:len(pngSig)], pngSig) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected PNG header", ErrInvalidSignature)
+	case "image/gif":
+		if len(head) >= 6 && (bytes.Equal(head[:6], []byte("GIF87a")) || bytes.Equal(head[:6], []byte("GIF89a"))) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected GIF header", ErrInvalidSignature)
+	case "image/webp":
+		if len(head) >= 12 && bytes.Equal(head[0:4], []byte("RIFF")) && bytes.Equal(head[8:12], []byte("WEBP")) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected WebP header", ErrInvalidSignature)
+	case "image/tiff":
+		if len(head) >= 4 && (bytes.Equal(head[0:4], []byte{0x49, 0x49, 0x2A, 0x00}) || bytes.Equal(head[0:4], []byte{0x4D, 0x4D, 0x00, 0x2A})) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected TIFF header", ErrInvalidSignature)
+	case "image/heic", "image/heif":
+		if hasISOBMFFBrand(head, []string{"heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1"}) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected HEIC/HEIF ftyp brand", ErrInvalidSignature)
+	case "image/avif":
+		if hasISOBMFFBrand(head, []string{"avif", "avis", "mif1", "msf1"}) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected AVIF ftyp brand", ErrInvalidSignature)
+	default:
+		// Custom configured MIME type without a built-in signature checker.
+		if len(head) == 0 {
+			return fmt.Errorf("%w: empty object", ErrInvalidSignature)
+		}
+		return nil
+	}
+}
+
+func hasISOBMFFBrand(head []byte, brands []string) bool {
+	if len(head) < 12 || !bytes.Equal(head[4:8], []byte("ftyp")) {
+		return false
+	}
+	majorBrand := string(head[8:12])
+	for _, b := range brands {
+		if majorBrand == b {
+			return true
+		}
+	}
+	// Check compatible brands (starting at offset 16, 4 bytes each).
+	for off := 16; off+4 <= len(head) && off < 64; off += 4 {
+		compat := string(head[off : off+4])
+		for _, b := range brands {
+			if compat == b {
+				return true
+			}
+		}
+	}
+	return false
+}

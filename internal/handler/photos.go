@@ -1,0 +1,202 @@
+package handler
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"path"
+	"strconv"
+	"time"
+
+	"photo-vault/internal/storage"
+	"photo-vault/internal/upload"
+)
+
+// PhotoHandler manages listing, metadata, presigned download, and deletion of photos in R2.
+type PhotoHandler struct {
+	objectStore storage.Store
+	uploadSvc   *upload.Service
+	gallery     upload.GalleryScheduler
+	presignTTL  time.Duration
+	logger      *slog.Logger
+}
+
+// NewPhotoHandler constructs a PhotoHandler.
+func NewPhotoHandler(
+	objStore storage.Store,
+	uploadSvc *upload.Service,
+	gal upload.GalleryScheduler,
+	presignTTL time.Duration,
+	logger *slog.Logger,
+) *PhotoHandler {
+	return &PhotoHandler{
+		objectStore: objStore,
+		uploadSvc:   uploadSvc,
+		gallery:     gal,
+		presignTTL:  presignTTL,
+		logger:      logger,
+	}
+}
+
+type photoView struct {
+	PhotoID      string    `json:"photoId"`
+	ObjectKey    string    `json:"objectKey"`
+	Filename     string    `json:"filename"`
+	Size         int64     `json:"size"`
+	ETag         string    `json:"etag,omitempty"`
+	ContentType  string    `json:"contentType,omitempty"`
+	LastModified time.Time `json:"lastModified"`
+}
+
+type listPhotosResponse struct {
+	Photos                []photoView `json:"photos"`
+	NextContinuationToken string      `json:"nextContinuationToken,omitempty"`
+	HasMore               bool        `json:"hasMore"`
+}
+
+// List handles GET /api/v1/photos?limit=50&cursor=<token>.
+func (h *PhotoHandler) List(w http.ResponseWriter, r *http.Request) {
+	limit := int32(50)
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 200 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be an integer between 1 and 200")
+			return
+		}
+		limit = int32(n)
+	}
+	cursor := r.URL.Query().Get("cursor")
+
+	page, err := h.objectStore.ListObjects(r.Context(), cursor, limit)
+	if err != nil {
+		h.logger.Error("list photos failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list photos")
+		return
+	}
+
+	photos := make([]photoView, 0, len(page.Objects))
+	for _, obj := range page.Objects {
+		photoID, err := storage.EncodePhotoID(h.objectStore.Prefix(), obj.Key)
+		if err != nil {
+			continue
+		}
+		photos = append(photos, photoView{
+			PhotoID:      photoID,
+			ObjectKey:    obj.Key,
+			Filename:     path.Base(obj.Key),
+			Size:         obj.Size,
+			ETag:         obj.ETag,
+			ContentType:  obj.ContentType,
+			LastModified: obj.LastModified,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, listPhotosResponse{
+		Photos:                photos,
+		NextContinuationToken: page.NextContinuationToken,
+		HasMore:               page.IsTruncated,
+	})
+}
+
+// Get handles GET /api/v1/photos/{photoId}.
+func (h *PhotoHandler) Get(w http.ResponseWriter, r *http.Request) {
+	key, err := storage.DecodePhotoID(h.objectStore.Prefix(), r.PathValue("photoId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_photo_id", "invalid photo identifier")
+		return
+	}
+	info, err := h.objectStore.HeadObject(r.Context(), key)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "photo not found")
+		return
+	}
+	if err != nil {
+		h.logger.Error("get photo metadata failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to retrieve photo metadata")
+		return
+	}
+	writeJSON(w, http.StatusOK, photoView{
+		PhotoID:      r.PathValue("photoId"),
+		ObjectKey:    info.Key,
+		Filename:     path.Base(info.Key),
+		Size:         info.Size,
+		ETag:         info.ETag,
+		ContentType:  info.ContentType,
+		LastModified: info.LastModified,
+	})
+}
+
+// Download handles GET /api/v1/photos/{photoId}/download.
+func (h *PhotoHandler) Download(w http.ResponseWriter, r *http.Request) {
+	photoID := r.PathValue("photoId")
+	key, err := storage.DecodePhotoID(h.objectStore.Prefix(), photoID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_photo_id", "invalid photo identifier")
+		return
+	}
+	if _, err := h.objectStore.HeadObject(r.Context(), key); errors.Is(err, storage.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "photo not found")
+		return
+	} else if err != nil {
+		h.logger.Error("download head object failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to verify photo")
+		return
+	}
+
+	signed, err := h.objectStore.PresignGet(r.Context(), key, path.Base(key), h.presignTTL)
+	if err != nil {
+		h.logger.Error("presign download failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to generate download URL")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"photoId":     photoID,
+		"downloadUrl": signed.URL,
+		"method":      signed.Method,
+		"expiresAt":   signed.ExpiresAt,
+	})
+}
+
+// Delete handles DELETE /api/v1/photos/{photoId}.
+func (h *PhotoHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	photoID := r.PathValue("photoId")
+	key, err := storage.DecodePhotoID(h.objectStore.Prefix(), photoID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_photo_id", "invalid photo identifier")
+		return
+	}
+	if _, err := h.objectStore.HeadObject(r.Context(), key); errors.Is(err, storage.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "photo not found")
+		return
+	} else if err != nil {
+		h.logger.Error("delete head object failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to verify photo before deletion")
+		return
+	}
+
+	if err := h.objectStore.DeleteObject(r.Context(), key); err != nil {
+		h.logger.Error("delete photo failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to delete photo")
+		return
+	}
+
+	h.uploadSvc.InvalidateUsageCache()
+	syncScheduled := false
+	syncErr := ""
+	if h.gallery != nil {
+		if err := h.gallery.RequestSync(r.Context(), "delete", []string{key}); err != nil {
+			syncErr = "failed to schedule gallery refresh"
+			h.logger.Error("failed to schedule gallery sync after deletion", slog.String("error", err.Error()))
+		} else {
+			syncScheduled = true
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   true,
+		"photoId":              photoID,
+		"gallerySyncScheduled": syncScheduled,
+		"gallerySyncError":     syncErr,
+	})
+}

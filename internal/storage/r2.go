@@ -1,0 +1,339 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+)
+
+// R2Config holds connection and isolation parameters for Cloudflare R2.
+type R2Config struct {
+	AccountID       string
+	AccessKeyID     string
+	SecretAccessKey string
+	BucketName      string
+	Region          string
+	Prefix          string
+	RequestTimeout  time.Duration
+}
+
+// R2Store implements Store against Cloudflare R2 using AWS SDK for Go v2.
+type R2Store struct {
+	client    *s3.Client
+	presigner *s3.PresignClient
+	bucket    string
+	prefix    string
+}
+
+// NewR2Store initializes a Cloudflare R2 S3 client configured with:
+//   - Custom BaseEndpoint https://<account_id>.r2.cloudflarestorage.com
+//   - Region "auto"
+//   - RequestChecksumCalculationWhenRequired / ResponseChecksumValidationWhenRequired
+//     to avoid automatic CRC32 headers that break browser presigned PUT uploads on R2.
+func NewR2Store(ctx context.Context, cfg R2Config) (*R2Store, error) {
+	prefix, err := NormalizePrefix(cfg.Prefix)
+	if err != nil {
+		return nil, fmt.Errorf("invalid R2 prefix: %w", err)
+	}
+	region := cfg.Region
+	if region == "" {
+		region = "auto"
+	}
+	timeout := cfg.RequestTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	httpClient := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		},
+	}
+
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx,
+		awsconfig.WithRegion(region),
+		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
+			cfg.AccessKeyID,
+			cfg.SecretAccessKey,
+			"",
+		)),
+		awsconfig.WithHTTPClient(httpClient),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load aws sdk config: %w", err)
+	}
+
+	endpoint := fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfg.AccountID)
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(endpoint)
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+
+	return &R2Store{
+		client:    client,
+		presigner: s3.NewPresignClient(client),
+		bucket:    cfg.BucketName,
+		prefix:    prefix,
+	}, nil
+}
+
+// Prefix returns the normalized R2 prefix that bounds every operation.
+func (r *R2Store) Prefix() string {
+	return r.prefix
+}
+
+// PresignPut generates a short-lived presigned PUT URL restricted to the configured prefix.
+func (r *R2Store) PresignPut(ctx context.Context, key, contentType string, ttl time.Duration) (*PresignedRequest, error) {
+	if err := ValidateKey(r.prefix, key); err != nil {
+		return nil, err
+	}
+	input := &s3.PutObjectInput{
+		Bucket: aws.String(r.bucket),
+		Key:    aws.String(key),
+	}
+	if contentType != "" {
+		input.ContentType = aws.String(contentType)
+	}
+
+	res, err := r.presigner.PresignPutObject(ctx, input, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return nil, fmt.Errorf("presign put object: %w", err)
+	}
+
+	headers := flattenSignedHeaders(res.SignedHeader)
+	if contentType != "" && headers["Content-Type"] == "" {
+		headers["Content-Type"] = contentType
+	}
+	return &PresignedRequest{
+		URL:       res.URL,
+		Method:    res.Method,
+		Headers:   headers,
+		ExpiresAt: time.Now().UTC().Add(ttl),
+	}, nil
+}
+
+// PresignGet generates a short-lived presigned GET URL restricted to the configured prefix.
+func (r *R2Store) PresignGet(ctx context.Context, key, downloadFilename string, ttl time.Duration) (*PresignedRequest, error) {
+	if err := ValidateKey(r.prefix, key); err != nil {
+		return nil, err
+	}
+	input := &s3.GetObjectInput{
+		Bucket: aws.String(r.bucket),
+		Key:    aws.String(key),
+	}
+	if downloadFilename != "" {
+		safeName, err := SanitizeFilename(downloadFilename)
+		if err == nil {
+			input.ResponseContentDisposition = aws.String(fmt.Sprintf(`attachment; filename="%s"`, safeName))
+		}
+	}
+
+	res, err := r.presigner.PresignGetObject(ctx, input, s3.WithPresignExpires(ttl))
+	if err != nil {
+		return nil, fmt.Errorf("presign get object: %w", err)
+	}
+	return &PresignedRequest{
+		URL:       res.URL,
+		Method:    res.Method,
+		Headers:   flattenSignedHeaders(res.SignedHeader),
+		ExpiresAt: time.Now().UTC().Add(ttl),
+	}, nil
+}
+
+// HeadObject verifies object existence and retrieves metadata under the configured prefix.
+func (r *R2Store) HeadObject(ctx context.Context, key string) (*ObjectInfo, error) {
+	if err := ValidateKey(r.prefix, key); err != nil {
+		return nil, err
+	}
+	out, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(r.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("head object: %w", err)
+	}
+	return &ObjectInfo{
+		Key:          key,
+		Size:         aws.ToInt64(out.ContentLength),
+		ETag:         strings.Trim(aws.ToString(out.ETag), `"`),
+		ContentType:  aws.ToString(out.ContentType),
+		LastModified: aws.ToTime(out.LastModified).UTC(),
+	}, nil
+}
+
+// GetObjectRange performs a bounded ranged GET (e.g. bytes=0-63) without downloading the full object.
+func (r *R2Store) GetObjectRange(ctx context.Context, key string, start, end int64) ([]byte, error) {
+	if err := ValidateKey(r.prefix, key); err != nil {
+		return nil, err
+	}
+	if start < 0 || end < start || (end-start) > 64*1024 {
+		return nil, errors.New("invalid byte range")
+	}
+	out, err := r.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(r.bucket),
+		Key:    aws.String(key),
+		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", start, end)),
+	})
+	if err != nil {
+		if isNotFoundError(err) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("get object range: %w", err)
+	}
+	defer out.Body.Close()
+
+	maxRead := (end - start) + 1
+	data, err := io.ReadAll(io.LimitReader(out.Body, maxRead))
+	if err != nil {
+		return nil, fmt.Errorf("read object range: %w", err)
+	}
+	return data, nil
+}
+
+// ListObjects lists a single paginated slice of objects strictly under the configured prefix.
+func (r *R2Store) ListObjects(ctx context.Context, continuationToken string, maxKeys int32) (*ListPage, error) {
+	if maxKeys <= 0 || maxKeys > 1000 {
+		maxKeys = 50
+	}
+	input := &s3.ListObjectsV2Input{
+		Bucket:  aws.String(r.bucket),
+		Prefix:  aws.String(r.prefix),
+		MaxKeys: aws.Int32(maxKeys),
+	}
+	if continuationToken != "" {
+		input.ContinuationToken = aws.String(continuationToken)
+	}
+
+	out, err := r.client.ListObjectsV2(ctx, input)
+	if err != nil {
+		return nil, fmt.Errorf("list objects: %w", err)
+	}
+
+	objects := make([]ObjectInfo, 0, len(out.Contents))
+	for _, obj := range out.Contents {
+		k := aws.ToString(obj.Key)
+		if err := ValidateKey(r.prefix, k); err != nil {
+			continue
+		}
+		// Skip directory placeholder keys ending in '/'.
+		if strings.HasSuffix(k, "/") {
+			continue
+		}
+		objects = append(objects, ObjectInfo{
+			Key:          k,
+			Size:         aws.ToInt64(obj.Size),
+			ETag:         strings.Trim(aws.ToString(obj.ETag), `"`),
+			LastModified: aws.ToTime(obj.LastModified).UTC(),
+		})
+	}
+
+	return &ListPage{
+		Objects:               objects,
+		NextContinuationToken: aws.ToString(out.NextContinuationToken),
+		IsTruncated:           aws.ToBool(out.IsTruncated),
+	}, nil
+}
+
+// DeleteObject removes a single object strictly inside the configured prefix.
+func (r *R2Store) DeleteObject(ctx context.Context, key string) error {
+	if err := ValidateKey(r.prefix, key); err != nil {
+		return err
+	}
+	_, err := r.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(r.bucket),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return fmt.Errorf("delete object: %w", err)
+	}
+	return nil
+}
+
+// CalculateUsage paginates through all objects under the configured prefix and sums size and count
+// without retaining the full object list in memory.
+func (r *R2Store) CalculateUsage(ctx context.Context) (*UsageStats, error) {
+	var (
+		token string
+		stats UsageStats
+	)
+	for {
+		page, err := r.ListObjects(ctx, token, 1000)
+		if err != nil {
+			return nil, err
+		}
+		for _, obj := range page.Objects {
+			stats.TotalBytes += obj.Size
+			stats.ObjectCount++
+		}
+		if !page.IsTruncated || page.NextContinuationToken == "" {
+			break
+		}
+		token = page.NextContinuationToken
+	}
+	return &stats, nil
+}
+
+// CheckConnectivity verifies bucket reachability and prefix access with a minimal 1-key ListObjectsV2 call.
+func (r *R2Store) CheckConnectivity(ctx context.Context) error {
+	_, err := r.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(r.bucket),
+		Prefix:  aws.String(r.prefix),
+		MaxKeys: aws.Int32(1),
+	})
+	if err != nil {
+		return fmt.Errorf("r2 connectivity check failed: %w", err)
+	}
+	return nil
+}
+
+// flattenSignedHeaders converts http.Header returned by the AWS presigner into a browser-usable map.
+// The "Host" header is excluded because browsers forbid manually setting it in fetch()/XHR.
+func flattenSignedHeaders(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, vals := range h {
+		if strings.EqualFold(k, "Host") || len(vals) == 0 {
+			continue
+		}
+		out[k] = strings.Join(vals, ", ")
+	}
+	return out
+}
+
+func isNotFoundError(err error) bool {
+	var notFound *types.NotFound
+	var noSuchKey *types.NoSuchKey
+	if errors.As(err, &notFound) || errors.As(err, &noSuchKey) {
+		return true
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NotFound", "NoSuchKey", "404":
+			return true
+		}
+	}
+	return false
+}

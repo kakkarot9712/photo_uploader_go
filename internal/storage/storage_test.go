@@ -1,0 +1,168 @@
+package storage
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestSanitizeFilename(t *testing.T) {
+	validCases := []struct {
+		in   string
+		want string
+	}{
+		{"IMG_001.JPG", "IMG_001.jpg"},
+		{"my vacation photo!.png", "my-vacation-photo.png"},
+		{"photo.jpeg", "photo.jpeg"},
+	}
+	for _, tc := range validCases {
+		got, err := SanitizeFilename(tc.in)
+		if err != nil {
+			t.Fatalf("SanitizeFilename(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("SanitizeFilename(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"",
+		"../secret.jpg",
+		"dir/photo.jpg",
+		`dir\photo.jpg`,
+		"bad\x00name.jpg",
+		"bad\nname.jpg",
+		"a..b.jpg",
+	}
+	for _, in := range invalidCases {
+		if _, err := SanitizeFilename(in); err == nil {
+			t.Fatalf("SanitizeFilename(%q) expected error, got nil", in)
+		}
+	}
+}
+
+func TestGenerateObjectKeyAndPrefixIsolation(t *testing.T) {
+	ts := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	key, err := GenerateObjectKey("galleries/personal/", "IMG_001.JPG", "image/jpeg", ts)
+	if err != nil {
+		t.Fatalf("GenerateObjectKey failed: %v", err)
+	}
+	if !strings.HasPrefix(key, "galleries/personal/2026/12/") {
+		t.Fatalf("unexpected key prefix: %q", key)
+	}
+	if !strings.HasSuffix(key, "-IMG_001.jpg") {
+		t.Fatalf("unexpected key suffix: %q", key)
+	}
+
+	// Ensure keys outside prefix are rejected.
+	for _, bad := range []string{
+		"",
+		"/galleries/personal/2026/12/a.jpg",
+		"galleries/other/2026/12/a.jpg",
+		"galleries/personal/",
+		"galleries/personal/../other/a.jpg",
+		"galleries/personal/2026//12/a.jpg",
+	} {
+		if err := ValidateKey("galleries/personal/", bad); err == nil {
+			t.Fatalf("ValidateKey(%q) expected error, got nil", bad)
+		}
+	}
+}
+
+func TestPhotoIDRoundTripAndTraversalRejection(t *testing.T) {
+	const prefix = "galleries/personal/"
+	key := "galleries/personal/2026/12/manual-photo.jpg"
+	id, err := EncodePhotoID(prefix, key)
+	if err != nil {
+		t.Fatalf("EncodePhotoID failed: %v", err)
+	}
+	decoded, err := DecodePhotoID(prefix, id)
+	if err != nil {
+		t.Fatalf("DecodePhotoID failed: %v", err)
+	}
+	if decoded != key {
+		t.Fatalf("got %q, want %q", decoded, key)
+	}
+
+	// Attempting to decode traversal outside prefix must fail.
+	evilID := "Li4vb3RoZXIvc2VjcmV0LmpwZw" // "../other/secret.jpg"
+	if _, err := DecodePhotoID(prefix, evilID); err == nil {
+		t.Fatalf("expected traversal photoId to be rejected")
+	}
+}
+
+func TestValidateMagicBytes(t *testing.T) {
+	cases := []struct {
+		mime string
+		data []byte
+		ok   bool
+	}{
+		{"image/jpeg", []byte{0xFF, 0xD8, 0xFF, 0xE0}, true},
+		{"image/jpeg", []byte("not-a-jpeg"), false},
+		{"image/png", []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, true},
+		{"image/gif", []byte("GIF89a\x01\x00"), true},
+		{"image/webp", []byte("RIFF\x00\x00\x00\x00WEBP"), true},
+		{"image/tiff", []byte{0x49, 0x49, 0x2A, 0x00}, true},
+		{"image/heic", []byte("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"), true},
+		{"image/heif", []byte("\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1"), true},
+		{"image/avif", []byte("\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif"), true},
+		{"image/png", []byte{0xFF, 0xD8, 0xFF}, false},
+	}
+
+	for _, tc := range cases {
+		err := ValidateMagicBytes(tc.mime, tc.data)
+		if tc.ok && err != nil {
+			t.Fatalf("ValidateMagicBytes(%s) expected ok, got %v", tc.mime, err)
+		}
+		if !tc.ok && err == nil {
+			t.Fatalf("ValidateMagicBytes(%s) expected error, got nil", tc.mime)
+		}
+	}
+}
+
+func TestR2StorePresignAndPrefixEnforcement(t *testing.T) {
+	// Ensure no real network calls are made during presign.
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	r2, err := NewR2Store(context.Background(), R2Config{
+		AccountID:       "0123456789abcdef",
+		AccessKeyID:     "AKIA_TEST",
+		SecretAccessKey: "SECRET_TEST",
+		BucketName:      "photo-vault-test",
+		Region:          "auto",
+		Prefix:          "galleries/personal/",
+	})
+	if err != nil {
+		t.Fatalf("NewR2Store failed: %v", err)
+	}
+
+	put, err := r2.PresignPut(context.Background(), "galleries/personal/2026/12/u1-img.jpg", "image/jpeg", 10*time.Minute)
+	if err != nil {
+		t.Fatalf("PresignPut failed: %v", err)
+	}
+	if put.Method != http.MethodPut {
+		t.Fatalf("expected PUT, got %q", put.Method)
+	}
+	if !strings.Contains(put.URL, "0123456789abcdef.r2.cloudflarestorage.com") {
+		t.Fatalf("expected R2 endpoint in presigned URL, got %q", put.URL)
+	}
+	if _, hasHost := put.Headers["Host"]; hasHost {
+		t.Fatalf("Host header must not be returned for browser fetch()")
+	}
+	if put.Headers["Content-Type"] != "image/jpeg" {
+		t.Fatalf("expected Content-Type header, got %v", put.Headers)
+	}
+
+	if _, err := r2.PresignPut(context.Background(), "other/prefix/img.jpg", "image/jpeg", 10*time.Minute); err == nil {
+		t.Fatalf("expected prefix violation error")
+	}
+	if err := r2.DeleteObject(context.Background(), "other/prefix/img.jpg"); err == nil {
+		t.Fatalf("expected delete prefix violation error")
+	}
+}

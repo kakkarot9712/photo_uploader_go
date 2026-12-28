@@ -1,0 +1,43 @@
+[Unit]
+Description=Photo Vault Upload & Management Backend
+After=network-online.target rclone-mount.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=photovault
+Group=photovault
+WorkingDirectory=/opt/photo-vault
+EnvironmentFile=/etc/photo-vault/photo-vault.env
+ExecStart=/opt/photo-vault/photo-vault
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Resource limits suited for a Raspberry Pi shared with Immich & Jellyfin
+MemoryHigh=128M
+MemoryMax=256M
+TasksMax=64
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/photo-vault
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+# Logging via journald
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=photo-vault
+
+[Install]
+WantedBy=multi-user.target

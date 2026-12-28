@@ -1,0 +1,31 @@
+package handler
+
+import (
+	"log/slog"
+	"net/http"
+
+	"photo-vault/internal/upload"
+)
+
+// StorageHandler serves storage quota and usage statistics.
+type StorageHandler struct {
+	uploadSvc *upload.Service
+	logger    *slog.Logger
+}
+
+// NewStorageHandler constructs a StorageHandler.
+func NewStorageHandler(uploadSvc *upload.Service, logger *slog.Logger) *StorageHandler {
+	return &StorageHandler{uploadSvc: uploadSvc, logger: logger}
+}
+
+// Usage handles GET /api/v1/storage/usage?refresh=true.
+func (h *StorageHandler) Usage(w http.ResponseWriter, r *http.Request) {
+	forceRefresh := r.URL.Query().Get("refresh") == "true"
+	report, err := h.uploadSvc.GetUsage(r.Context(), forceRefresh)
+	if err != nil {
+		h.logger.Error("storage usage calculation failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to calculate storage usage")
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}

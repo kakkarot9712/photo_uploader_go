@@ -1,0 +1,412 @@
+package gallery
+
+import (
+	"context"
+	"log/slog"
+	"sync"
+	"time"
+
+	"photo-vault/internal/store"
+)
+
+// RcloneController defines the rclone operations needed by the sync worker.
+type RcloneController interface {
+	CheckAvailable(ctx context.Context) error
+	Forget(ctx context.Context, objectKeys []string) error
+	Refresh(ctx context.Context, objectKeys []string) error
+	ConfirmPathState(ctx context.Context, objectKey string, expectExists bool) error
+}
+
+// ImmichController defines the Immich operations needed by the sync worker.
+type ImmichController interface {
+	ScanLibrary(ctx context.Context) error
+	IsLibraryScanRunning(ctx context.Context) (running bool, supported bool, err error)
+}
+
+// StatusSnapshot is returned by GET /api/v1/gallery/status.
+type StatusSnapshot struct {
+	Pending             bool       `json:"pending"`
+	SyncInProgress      bool       `json:"syncInProgress"`
+	PendingReason       string     `json:"pendingReason,omitempty"`
+	LastScanRequestedAt *time.Time `json:"lastScanRequestedAt,omitempty"`
+	LastScanCompletedAt *time.Time `json:"lastScanCompletedAt,omitempty"`
+	LastError           string     `json:"lastError,omitempty"`
+	ConsecutiveFailures int        `json:"consecutiveFailures"`
+	NextAttemptAt       *time.Time `json:"nextAttemptAt,omitempty"`
+}
+
+// Worker debounces, coalesces, persists, and retries gallery refresh requests.
+type Worker struct {
+	store     *store.Store
+	rclone    RcloneController
+	immich    ImmichController
+	logger    *slog.Logger
+	debounce  time.Duration
+	baseRetry time.Duration
+	maxRetry  time.Duration
+	now       func() time.Time
+
+	mu             sync.Mutex
+	state          store.GallerySyncState
+	syncInProgress bool
+	wakeCh         chan struct{}
+	stopOnce       sync.Once
+	stopCh         chan struct{}
+	doneCh         chan struct{}
+	started        bool
+}
+
+// NewWorker creates a new background gallery sync worker.
+func NewWorker(
+	st *store.Store,
+	rclone RcloneController,
+	immich ImmichController,
+	logger *slog.Logger,
+	debounce time.Duration,
+) *Worker {
+	return &Worker{
+		store:     st,
+		rclone:    rclone,
+		immich:    immich,
+		logger:    logger,
+		debounce:  debounce,
+		baseRetry: 5 * time.Second,
+		maxRetry:  15 * time.Minute,
+		now:       func() time.Time { return time.Now().UTC() },
+		wakeCh:    make(chan struct{}, 1),
+		stopCh:    make(chan struct{}),
+		doneCh:    make(chan struct{}),
+	}
+}
+
+// SetRetryBounds overrides backoff bounds (used in tests).
+func (w *Worker) SetRetryBounds(base, max time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.baseRetry = base
+	w.maxRetry = max
+}
+
+// SetClock overrides the time source (used in tests).
+func (w *Worker) SetClock(fn func() time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.now = fn
+}
+
+// Start loads persisted sync state from SQLite and launches the worker goroutine.
+func (w *Worker) Start(ctx context.Context) error {
+	st, err := w.store.GetGallerySyncState(ctx)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.state = *st
+	w.started = true
+	w.mu.Unlock()
+
+	go w.loop(ctx)
+	return nil
+}
+
+// Stop signals the worker to shut down gracefully and waits for it to finish.
+func (w *Worker) Stop(ctx context.Context) {
+	w.stopOnce.Do(func() {
+		close(w.stopCh)
+	})
+	w.mu.Lock()
+	started := w.started
+	w.mu.Unlock()
+	if !started {
+		return
+	}
+	select {
+	case <-w.doneCh:
+	case <-ctx.Done():
+	}
+}
+
+// RequestSync schedules a debounced gallery sync, coalescing repeated requests.
+func (w *Worker) RequestSync(ctx context.Context, reason string, affectedKeys []string) error {
+	return w.enqueue(ctx, reason, affectedKeys, w.debounce)
+}
+
+// TriggerNow schedules an immediate gallery sync (bypasses debounce delay).
+func (w *Worker) TriggerNow(ctx context.Context, reason string) error {
+	return w.enqueue(ctx, reason, nil, 0)
+}
+
+// Status returns a snapshot of the current gallery synchronization state.
+func (w *Worker) Status() StatusSnapshot {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return StatusSnapshot{
+		Pending:             w.state.Pending,
+		SyncInProgress:      w.syncInProgress,
+		PendingReason:       w.state.PendingReason,
+		LastScanRequestedAt: cloneTime(w.state.LastScanRequestedAt),
+		LastScanCompletedAt: cloneTime(w.state.LastScanCompletedAt),
+		LastError:           w.state.LastError,
+		ConsecutiveFailures: w.state.ConsecutiveFailures,
+		NextAttemptAt:       cloneTime(w.state.NextAttemptAt),
+	}
+}
+
+func (w *Worker) enqueue(ctx context.Context, reason string, affectedKeys []string, delay time.Duration) error {
+	w.mu.Lock()
+	now := w.now()
+	next := now.Add(delay)
+	w.state.Pending = true
+	if reason != "" {
+		w.state.PendingReason = reason
+	}
+	w.state.AffectedPaths = mergePaths(w.state.AffectedPaths, affectedKeys)
+	w.state.LastScanRequestedAt = &now
+	// For debounced requests, push the next attempt out to coalesce bursts.
+	// For immediate triggers (delay == 0), pull it forward to now.
+	if delay == 0 || w.state.NextAttemptAt == nil || next.After(*w.state.NextAttemptAt) {
+		w.state.NextAttemptAt = &next
+	}
+	w.state.UpdatedAt = now
+	snapshot := w.state
+	w.mu.Unlock()
+
+	if err := w.store.SaveGallerySyncState(ctx, snapshot); err != nil {
+		return err
+	}
+	w.wake()
+	return nil
+}
+
+func (w *Worker) wake() {
+	select {
+	case w.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Worker) loop(ctx context.Context) {
+	defer close(w.doneCh)
+
+	var timer *time.Timer
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+	}
+	defer stopTimer()
+
+	for {
+		w.mu.Lock()
+		pending := w.state.Pending
+		nextAt := cloneTime(w.state.NextAttemptAt)
+		now := w.now()
+		w.mu.Unlock()
+
+		if pending {
+			var wait time.Duration
+			if nextAt != nil {
+				wait = nextAt.Sub(now)
+			}
+			if wait <= 0 {
+				w.runOnce(ctx)
+				continue
+			}
+			stopTimer()
+			timer = time.NewTimer(wait)
+			select {
+			case <-w.stopCh:
+				return
+			case <-ctx.Done():
+				return
+			case <-w.wakeCh:
+				continue
+			case <-timer.C:
+				continue
+			}
+		}
+
+		stopTimer()
+		select {
+		case <-w.stopCh:
+			return
+		case <-ctx.Done():
+			return
+		case <-w.wakeCh:
+			continue
+		}
+	}
+}
+
+func (w *Worker) runOnce(ctx context.Context) {
+	w.mu.Lock()
+	w.syncInProgress = true
+	paths := append([]string(nil), w.state.AffectedPaths...)
+	reason := w.state.PendingReason
+	reqAt := cloneTime(w.state.LastScanRequestedAt)
+	w.mu.Unlock()
+
+	err := w.executeSync(ctx, reason, paths)
+
+	w.mu.Lock()
+	w.syncInProgress = false
+	now := w.now()
+
+	if err != nil {
+		w.state.ConsecutiveFailures++
+		w.state.LastError = err.Error()
+		backoff := w.computeBackoff(w.state.ConsecutiveFailures)
+		next := now.Add(backoff)
+		w.state.NextAttemptAt = &next
+		w.state.Pending = true
+		w.state.UpdatedAt = now
+		w.logger.Warn("gallery sync failed; scheduled retry",
+			slog.String("reason", reason),
+			slog.Int("consecutive_failures", w.state.ConsecutiveFailures),
+			slog.Duration("retry_in", backoff),
+			slog.String("error", err.Error()),
+		)
+	} else {
+		// If a newer request arrived while this sync was running, keep pending=true so it coalesces cleanly.
+		newerRequested := w.state.LastScanRequestedAt != nil && reqAt != nil && w.state.LastScanRequestedAt.After(*reqAt)
+		if !newerRequested {
+			w.state.Pending = false
+			w.state.PendingReason = ""
+			w.state.AffectedPaths = nil
+			w.state.NextAttemptAt = nil
+		} else {
+			next := now.Add(w.debounce)
+			w.state.NextAttemptAt = &next
+		}
+		w.state.LastScanCompletedAt = &now
+		w.state.LastError = ""
+		w.state.ConsecutiveFailures = 0
+		w.state.UpdatedAt = now
+		w.logger.Info("gallery sync completed",
+			slog.String("reason", reason),
+			slog.Int("affected_paths", len(paths)),
+		)
+	}
+	snapshot := w.state
+	w.mu.Unlock()
+
+	// Persist with background context if request context is still alive, bounded timeout.
+	saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if saveErr := w.store.SaveGallerySyncState(saveCtx, snapshot); saveErr != nil {
+		w.logger.Error("failed to persist gallery sync state", slog.String("error", saveErr.Error()))
+	}
+}
+
+func (w *Worker) executeSync(ctx context.Context, reason string, paths []string) error {
+	if err := w.rclone.CheckAvailable(ctx); err != nil {
+		return err
+	}
+
+	if err := w.rclone.Forget(ctx, paths); err != nil {
+		return err
+	}
+	// Best-effort refresh so newly uploaded files appear promptly in the mount.
+	if err := w.rclone.Refresh(ctx, paths); err != nil {
+		w.logger.Debug("rclone vfs/refresh returned error after forget", slog.String("error", err.Error()))
+	}
+
+	// Best-effort mount visibility confirmation (only active when RCLONE_MOUNT_PATH is set).
+	if len(paths) > 0 && reason != "delete" {
+		sampleLimit := len(paths)
+		if sampleLimit > 20 {
+			sampleLimit = 20
+		}
+		for _, p := range paths[:sampleLimit] {
+			if err := w.rclone.ConfirmPathState(ctx, p, true); err != nil {
+				return err
+			}
+		}
+	} else if len(paths) > 0 && reason == "delete" {
+		sampleLimit := len(paths)
+		if sampleLimit > 20 {
+			sampleLimit = 20
+		}
+		for _, p := range paths[:sampleLimit] {
+			if err := w.rclone.ConfirmPathState(ctx, p, false); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Avoid overlapping Immich library scans when the API supports checking queue state.
+	running, supported, err := w.immich.IsLibraryScanRunning(ctx)
+	if err != nil {
+		w.logger.Debug("immich overlap check failed; proceeding with scan", slog.String("error", err.Error()))
+	} else if supported && running {
+		return errScanInProgress
+	}
+
+	return w.immich.ScanLibrary(ctx)
+}
+
+var errScanInProgress = &retryableError{msg: "immich library scan already in progress"}
+
+type retryableError struct {
+	msg string
+}
+
+func (e *retryableError) Error() string { return e.msg }
+
+func (w *Worker) computeBackoff(failures int) time.Duration {
+	if failures <= 1 {
+		return w.baseRetry
+	}
+	d := w.baseRetry
+	for i := 1; i < failures; i++ {
+		if d >= w.maxRetry/2 {
+			return w.maxRetry
+		}
+		d *= 2
+	}
+	if d > w.maxRetry {
+		return w.maxRetry
+	}
+	return d
+}
+
+func mergePaths(existing, added []string) []string {
+	if len(added) == 0 {
+		return existing
+	}
+	const maxTrackedPaths = 500
+	seen := make(map[string]struct{}, len(existing)+len(added))
+	out := make([]string, 0, len(existing)+len(added))
+	for _, p := range existing {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	for _, p := range added {
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+		if len(out) >= maxTrackedPaths {
+			break
+		}
+	}
+	return out
+}
+
+func cloneTime(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
