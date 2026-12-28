@@ -1,9 +1,17 @@
+import { loadEnv } from 'vite';
 import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  const proxyTarget =
+    env.VITE_DEV_PROXY_TARGET?.trim() ||
+    env.VITE_API_BASE_URL?.trim() ||
+    'http://127.0.0.1:8080';
+
+  return {
   plugins: [
     react(),
     tailwindcss(),
@@ -69,15 +77,15 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8080',
+        target: proxyTarget,
         changeOrigin: true,
       },
       '/healthz': {
-        target: 'http://127.0.0.1:8080',
+        target: proxyTarget,
         changeOrigin: true,
       },
       '/readyz': {
-        target: 'http://127.0.0.1:8080',
+        target: proxyTarget,
         changeOrigin: true,
       },
     },
@@ -93,4 +101,5 @@ export default defineConfig({
     setupFiles: ['./src/test/setup.ts'],
     css: false,
   },
+  };
 });

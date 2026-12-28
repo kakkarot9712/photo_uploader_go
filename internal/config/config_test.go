@@ -138,3 +138,27 @@ func TestLoadDotEnvDoesNotOverrideExisting(t *testing.T) {
 		t.Fatalf("expected existing env preserved, got %q", got)
 	}
 }
+
+func TestLoadFromLookupOptionalEmptyPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]string)
+	}{
+		{"unset", func(m map[string]string) { delete(m, "R2_PREFIX") }},
+		{"empty", func(m map[string]string) { m["R2_PREFIX"] = "" }},
+		{"whitespace", func(m map[string]string) { m["R2_PREFIX"] = "   " }},
+		{"root slash", func(m map[string]string) { m["R2_PREFIX"] = "/" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := validEnv()
+			tc.mutate(env)
+			cfg, err := LoadFromLookup(mapLookup(env))
+			if err != nil {
+				t.Fatalf("expected valid config, got error: %v", err)
+			}
+			if cfg.R2Prefix != "" {
+				t.Fatalf("expected empty R2Prefix for bucket root, got %q", cfg.R2Prefix)
+			}
+		})
+	}
+}

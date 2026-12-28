@@ -28,6 +28,7 @@ export function PhotosPage() {
   const { showToast } = useToast();
 
   const [folder, setFolder] = useState('');
+  const [browseFolders, setBrowseFolders] = useState(false);
   const [searchInput, setSearchInput] = useState('');
   const [activeQuery, setActiveQuery] = useState('');
   const [cursorHistory, setCursorHistory] = useState<string[]>([]);
@@ -38,13 +39,13 @@ export function PhotosPage() {
   const [bulkDeleting, setBulkDeleting] = useState(false);
 
   const photosQuery = useQuery({
-    queryKey: ['photos', folder, activeQuery, currentCursor],
+    queryKey: ['photos', folder, browseFolders, activeQuery, currentCursor],
     queryFn: () =>
       api.listPhotos({
         limit: PAGE_SIZE,
         cursor: currentCursor || undefined,
         folder: folder || undefined,
-        delimiter: !activeQuery,
+        delimiter: browseFolders && !activeQuery,
         q: activeQuery || undefined,
       }),
   });
@@ -224,30 +225,46 @@ export function PhotosPage() {
           )}
         </form>
 
-        <div className="mt-3 flex flex-wrap items-center gap-1 text-xs text-slate-600 dark:text-slate-400">
-          <button
-            type="button"
-            onClick={() => navigateFolder('')}
-            className={`rounded px-1.5 py-0.5 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 ${
-              !folder ? 'text-sky-700 dark:text-sky-400' : ''
-            }`}
-          >
-            Root
-          </button>
-          {breadcrumbs.map((crumb) => (
-            <span key={crumb.path} className="inline-flex items-center gap-1">
-              <ChevronRight className="h-3.5 w-3.5 opacity-60" aria-hidden="true" />
-              <button
-                type="button"
-                onClick={() => navigateFolder(crumb.path)}
-                className={`rounded px-1.5 py-0.5 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 ${
-                  folder === crumb.path ? 'text-sky-700 dark:text-sky-400' : ''
-                }`}
-              >
-                {crumb.label}
-              </button>
-            </span>
-          ))}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => navigateFolder('')}
+              className={`rounded px-1.5 py-0.5 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 ${
+                !folder ? 'text-sky-700 dark:text-sky-400' : ''
+              }`}
+            >
+              Root
+            </button>
+            {breadcrumbs.map((crumb) => (
+              <span key={crumb.path} className="inline-flex items-center gap-1">
+                <ChevronRight className="h-3.5 w-3.5 opacity-60" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={() => navigateFolder(crumb.path)}
+                  className={`rounded px-1.5 py-0.5 font-medium hover:bg-slate-100 dark:hover:bg-slate-800 ${
+                    folder === crumb.path ? 'text-sky-700 dark:text-sky-400' : ''
+                  }`}
+                >
+                  {crumb.label}
+                </button>
+              </span>
+            ))}
+          </div>
+          {!activeQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                setBrowseFolders((v) => !v);
+                setCursorHistory([]);
+                setSelectedIds(new Set());
+              }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Folder className="h-3.5 w-3.5" aria-hidden="true" />
+              {browseFolders ? 'Show all photos' : 'Browse folders'}
+            </button>
+          )}
         </div>
       </Card>
 
@@ -283,15 +300,21 @@ export function PhotosPage() {
       {photosQuery.isLoading ? (
         <LoadingState label="Loading photos…" />
       ) : photos.length === 0 ? (
-        <EmptyState
-          icon={<Images className="h-6 w-6" aria-hidden="true" />}
-          title={activeQuery ? 'No matching photos' : 'No photos in this folder'}
-          description={
-            activeQuery
-              ? `No filenames matched "${activeQuery}".`
-              : 'Upload photos to see them listed here.'
-          }
-        />
+        browseFolders && folders.length > 0 && !activeQuery ? (
+          <p className="rounded-xl border border-slate-200 bg-white/60 px-4 py-6 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+            Select a folder above to view photos inside it.
+          </p>
+        ) : (
+          <EmptyState
+            icon={<Images className="h-6 w-6" aria-hidden="true" />}
+            title={activeQuery ? 'No matching photos' : 'No photos in this folder'}
+            description={
+              activeQuery
+                ? `No filenames matched "${activeQuery}".`
+                : 'Upload photos to see them listed here.'
+            }
+          />
+        )
       ) : (
         <Card className="overflow-hidden">
           <div className="flex items-center justify-between border-b border-slate-100 px-4 py-2.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">

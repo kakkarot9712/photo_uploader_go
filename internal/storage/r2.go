@@ -231,8 +231,10 @@ func (r *R2Store) ListPrefix(ctx context.Context, relPrefix, continuationToken s
 	}
 	input := &s3.ListObjectsV2Input{
 		Bucket:  aws.String(r.bucket),
-		Prefix:  aws.String(fullPrefix),
 		MaxKeys: aws.Int32(maxKeys),
+	}
+	if fullPrefix != "" {
+		input.Prefix = aws.String(fullPrefix)
 	}
 	if useDelimiter {
 		input.Delimiter = aws.String("/")
@@ -325,11 +327,14 @@ func (r *R2Store) CalculateUsage(ctx context.Context) (*UsageStats, error) {
 
 // CheckConnectivity verifies bucket reachability and prefix access with a minimal 1-key ListObjectsV2 call.
 func (r *R2Store) CheckConnectivity(ctx context.Context) error {
-	_, err := r.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+	input := &s3.ListObjectsV2Input{
 		Bucket:  aws.String(r.bucket),
-		Prefix:  aws.String(r.prefix),
 		MaxKeys: aws.Int32(1),
-	})
+	}
+	if r.prefix != "" {
+		input.Prefix = aws.String(r.prefix)
+	}
+	_, err := r.client.ListObjectsV2(ctx, input)
 	if err != nil {
 		return fmt.Errorf("r2 connectivity check failed: %w", err)
 	}

@@ -258,7 +258,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		R2SecretAccessKey: require("R2_SECRET_ACCESS_KEY"),
 		R2BucketName:      require("R2_BUCKET_NAME"),
 		R2Region:          get("R2_REGION", "auto"),
-		R2Prefix:          get("R2_PREFIX", "galleries/personal/"),
+		R2Prefix:          get("R2_PREFIX", ""),
 
 		ImmichURL:       strings.TrimRight(get("IMMICH_URL", "http://127.0.0.1:2283"), "/"),
 		ImmichPublicURL: strings.TrimRight(get("IMMICH_PUBLIC_URL", ""), "/"),
@@ -483,12 +483,15 @@ func isSafeAccountID(s string) bool {
 
 func normalizePrefix(raw string) (string, error) {
 	p := strings.TrimSpace(raw)
-	p = strings.TrimLeft(p, "/")
-	if p == "" {
-		return "", errors.New("must not be empty")
+	if p == "" || p == "/" {
+		return "", nil
 	}
 	if strings.Contains(p, "\\") || strings.ContainsRune(p, 0) {
 		return "", errors.New("contains invalid path characters")
+	}
+	p = strings.TrimLeft(p, "/")
+	if p == "" {
+		return "", nil
 	}
 	for _, seg := range strings.Split(strings.TrimRight(p, "/"), "/") {
 		if seg == "" || seg == "." || seg == ".." {

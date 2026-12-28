@@ -131,7 +131,7 @@ export interface UsageReport {
   quotaBytes: number;
   remainingBytes: number;
   reservedBytes: number;
-  pendingUploadCount: number;
+  pendingUploadCount?: number;
   cachedAt: string;
 }
 

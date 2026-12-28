@@ -105,12 +105,19 @@ var (
 
 const maxSanitizedFilenameLen = 120
 
-// NormalizePrefix ensures a storage prefix has no leading slash, ends with a single slash,
-// and contains no path traversal segments.
+// NormalizePrefix ensures a storage prefix is either empty (bucket root) or has no leading
+// slash, ends with a single slash, and contains no path traversal segments.
 func NormalizePrefix(raw string) (string, error) {
-	p := strings.TrimLeft(strings.TrimSpace(raw), "/")
-	if p == "" || strings.Contains(p, "\\") || strings.ContainsRune(p, 0) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "/" {
+		return "", nil
+	}
+	if strings.Contains(trimmed, "\\") || strings.ContainsRune(trimmed, 0) {
 		return "", ErrInvalidKey
+	}
+	p := strings.TrimLeft(trimmed, "/")
+	if p == "" {
+		return "", nil
 	}
 	for _, seg := range strings.Split(strings.TrimRight(p, "/"), "/") {
 		if seg == "" || seg == "." || seg == ".." {
@@ -147,15 +154,16 @@ func NormalizeRelativePrefix(raw string) (string, error) {
 	return cleaned + "/", nil
 }
 
-// ValidateKey ensures key is strictly inside prefix with no traversal segments.
+// ValidateKey ensures key is strictly inside prefix (or a valid root-relative key when prefix
+// is empty) with no traversal segments.
 func ValidateKey(prefix, key string) error {
-	if prefix == "" || key == "" {
+	if key == "" {
 		return ErrInvalidKey
 	}
 	if strings.Contains(key, "\\") || strings.ContainsRune(key, 0) || strings.HasPrefix(key, "/") {
 		return ErrInvalidKey
 	}
-	if !strings.HasPrefix(key, prefix) || len(key) <= len(prefix) {
+	if prefix != "" && (!strings.HasPrefix(key, prefix) || len(key) <= len(prefix)) {
 		return fmt.Errorf("%w: key outside allowed prefix", ErrInvalidKey)
 	}
 	for _, seg := range strings.Split(key, "/") {

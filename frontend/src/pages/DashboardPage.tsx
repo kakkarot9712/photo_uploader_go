@@ -180,7 +180,9 @@ export function DashboardPage() {
                 <Clock className="h-4 w-4" aria-hidden="true" />
               </div>
               <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-slate-100">
-                {usage.pendingUploadCount.toLocaleString()}
+                {usage.pendingUploadCount !== undefined
+                  ? usage.pendingUploadCount.toLocaleString()
+                  : '—'}
               </p>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                 {formatBytes(usage.reservedBytes)} reserved

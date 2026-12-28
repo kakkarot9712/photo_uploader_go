@@ -74,6 +74,7 @@ describe('photos & upload pages', () => {
 
     expect(await screen.findByText('vacation.jpg')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '2026' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /browse folders/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /delete vacation\.jpg/i }));
     expect(screen.getByRole('dialog')).toBeInTheDocument();

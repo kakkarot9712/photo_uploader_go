@@ -190,3 +190,73 @@ func TestNormalizeRelativePrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyPrefixBucketRoot(t *testing.T) {
+	for _, in := range []string{"", "  ", "/"} {
+		got, err := NormalizePrefix(in)
+		if err != nil {
+			t.Fatalf("NormalizePrefix(%q) unexpected error: %v", in, err)
+		}
+		if got != "" {
+			t.Fatalf("NormalizePrefix(%q) = %q, want empty", in, got)
+		}
+	}
+	for _, bad := range []string{"../up", "a/../b", "a/./b", `a\b`, "a//b"} {
+		if _, err := NormalizePrefix(bad); err == nil {
+			t.Fatalf("NormalizePrefix(%q) expected error, got nil", bad)
+		}
+	}
+
+	ts := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	key, err := GenerateObjectKey("", "IMG_001.JPG", "image/jpeg", ts)
+	if err != nil {
+		t.Fatalf("GenerateObjectKey with empty prefix failed: %v", err)
+	}
+	if !strings.HasPrefix(key, "2026/12/") {
+		t.Fatalf("expected key starting with 2026/12/, got %q", key)
+	}
+
+	for _, good := range []string{"photo.jpg", "2026/12/photo.jpg", key} {
+		if err := ValidateKey("", good); err != nil {
+			t.Fatalf("ValidateKey(\"\", %q) unexpected error: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"", "/", "/photo.jpg", "dir/", "../secret.jpg", "a/../b.jpg", "a/./b.jpg", "a//b.jpg", `a\b.jpg`} {
+		if err := ValidateKey("", bad); err == nil {
+			t.Fatalf("ValidateKey(\"\", %q) expected error, got nil", bad)
+		}
+	}
+
+	id, err := EncodePhotoID("", "photo.jpg")
+	if err != nil {
+		t.Fatalf("EncodePhotoID with empty prefix failed: %v", err)
+	}
+	decoded, err := DecodePhotoID("", id)
+	if err != nil || decoded != "photo.jpg" {
+		t.Fatalf("DecodePhotoID(\"\", %q) = %q, %v; want photo.jpg, nil", id, decoded, err)
+	}
+	if _, err := DecodePhotoID("", "Li4vc2VjcmV0LmpwZw"); err == nil { // "../secret.jpg"
+		t.Fatalf("expected traversal photoId to be rejected with empty prefix")
+	}
+
+	r2, err := NewR2Store(context.Background(), R2Config{
+		AccountID:       "0123456789abcdef",
+		AccessKeyID:     "AKIA_TEST",
+		SecretAccessKey: "SECRET_TEST",
+		BucketName:      "photo-vault-test",
+		Region:          "auto",
+		Prefix:          "",
+	})
+	if err != nil {
+		t.Fatalf("NewR2Store with empty prefix failed: %v", err)
+	}
+	if r2.Prefix() != "" {
+		t.Fatalf("expected empty prefix, got %q", r2.Prefix())
+	}
+	if _, err := r2.PresignPut(context.Background(), "2026/12/img.jpg", "image/jpeg", 10*time.Minute); err != nil {
+		t.Fatalf("PresignPut with empty prefix failed: %v", err)
+	}
+	if _, err := r2.PresignPut(context.Background(), "../escape.jpg", "image/jpeg", 10*time.Minute); err == nil {
+		t.Fatalf("expected traversal key rejected with empty prefix")
+	}
+}

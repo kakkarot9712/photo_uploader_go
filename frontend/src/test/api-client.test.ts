@@ -13,6 +13,7 @@ describe('api client', () => {
     setCsrfToken(null);
     setUnauthorizedHandler(null);
     setSavedServerBaseUrl('');
+    vi.stubEnv('VITE_API_BASE_URL', '');
     vi.restoreAllMocks();
   });
 
