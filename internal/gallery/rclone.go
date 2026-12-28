@@ -3,38 +3,77 @@
 package gallery
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+)
+
+const (
+	defaultMountInfoPath  = "/proc/self/mountinfo"
+	defaultFSCheckTimeout = 5 * time.Second
 )
 
 // RcloneClient interacts with a private, loopback-bound rclone Remote Control server.
 type RcloneClient struct {
-	baseURL    string
-	username   string
-	password   string
-	mountPath  string
-	r2Prefix   string
-	httpClient *http.Client
+	baseURL        string
+	username       string
+	password       string
+	mountPath      string
+	vfsName        string
+	r2Prefix       string
+	mountInfoPath  string
+	fsCheckTimeout time.Duration
+	logger         *slog.Logger
+	httpClient     *http.Client
+
+	mu          sync.RWMutex
+	resolvedVFS string
 }
 
 // RcloneConfig configures the rclone RC client.
 type RcloneConfig struct {
-	BaseURL   string
-	Username  string
-	Password  string
-	MountPath string
-	R2Prefix  string
-	Timeout   time.Duration
+	BaseURL        string
+	Username       string
+	Password       string
+	MountPath      string
+	VFSName        string
+	R2Prefix       string
+	MountInfoPath  string
+	FSCheckTimeout time.Duration
+	Timeout        time.Duration
+	Logger         *slog.Logger
+}
+
+// VFSStats holds a subset of fields returned by POST /vfs/stats.
+type VFSStats struct {
+	FS            string `json:"fs"`
+	MetadataCache struct {
+		Dirs  int64 `json:"dirs"`
+		Files int64 `json:"files"`
+	} `json:"metadataCache"`
+	Opt struct {
+		ReadOnly     bool  `json:"ReadOnly"`
+		DirCacheTime int64 `json:"DirCacheTime"`
+	} `json:"opt"`
+}
+
+// MountInfoEntry represents a parsed line from /proc/self/mountinfo.
+type MountInfoEntry struct {
+	MountPoint string
+	FSType     string
+	Source     string
 }
 
 // NewRcloneClient constructs an rclone RC client.
@@ -43,27 +82,46 @@ func NewRcloneClient(cfg RcloneConfig) *RcloneClient {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	fsTimeout := cfg.FSCheckTimeout
+	if fsTimeout <= 0 {
+		fsTimeout = defaultFSCheckTimeout
+	}
+	mountInfoPath := strings.TrimSpace(cfg.MountInfoPath)
+	if mountInfoPath == "" {
+		mountInfoPath = defaultMountInfoPath
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &RcloneClient{
-		baseURL:   strings.TrimRight(cfg.BaseURL, "/"),
-		username:  cfg.Username,
-		password:  cfg.Password,
-		mountPath: strings.TrimSpace(cfg.MountPath),
-		r2Prefix:  cfg.R2Prefix,
+		baseURL:        strings.TrimRight(cfg.BaseURL, "/"),
+		username:       cfg.Username,
+		password:       cfg.Password,
+		mountPath:      strings.TrimSpace(cfg.MountPath),
+		vfsName:        strings.TrimSpace(cfg.VFSName),
+		r2Prefix:       cfg.R2Prefix,
+		mountInfoPath:  mountInfoPath,
+		fsCheckTimeout: fsTimeout,
+		logger:         logger,
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
 	}
 }
 
-// CheckAvailable verifies the rclone RC API responds and, when reported, that a mount is active.
-// If RCLONE_MOUNT_PATH is configured, it also verifies the mount directory is accessible on disk.
+// CheckAvailable verifies rclone RC responsiveness, VFS existence and health via
+// POST /vfs/list and POST /vfs/stats, and (when RCLONE_MOUNT_PATH is configured)
+// confirms the actual OS mount via /proc/self/mountinfo and a bounded directory check.
+// It does not rely on POST /mount/listmounts because CLI/systemd mounts are omitted there.
 func (c *RcloneClient) CheckAvailable(ctx context.Context) error {
 	if _, err := c.post(ctx, "/rc/noop", map[string]any{}); err != nil {
 		return fmt.Errorf("rclone rc unavailable: %w", err)
 	}
 
-	body, err := c.post(ctx, "/mount/listmounts", map[string]any{})
-	if err == nil {
+	// Best-effort diagnostic query only; CLI/systemd-created mounts commonly return an empty list.
+	mountListCount := -1
+	if body, err := c.post(ctx, "/mount/listmounts", map[string]any{}); err == nil {
 		var resp struct {
 			MountPoints []struct {
 				MountPoint string `json:"MountPoint"`
@@ -71,28 +129,133 @@ func (c *RcloneClient) CheckAvailable(ctx context.Context) error {
 			} `json:"mountPoints"`
 		}
 		if jsonErr := json.Unmarshal(body, &resp); jsonErr == nil {
-			if len(resp.MountPoints) == 0 && c.mountPath == "" {
-				return errors.New("rclone reports no active mount points")
-			}
+			mountListCount = len(resp.MountPoints)
 		}
 	}
-	// If /mount/listmounts fails (e.g. older version or standalone VFS RC), fall through to filesystem check.
+
+	vfsName, err := c.verifyAndSelectVFS(ctx)
+	if err != nil {
+		return err
+	}
+
+	stats, err := c.GetVFSStats(ctx, vfsName)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	c.resolvedVFS = vfsName
+	c.mu.Unlock()
+
+	attrs := []any{
+		slog.String("vfs", vfsName),
+		slog.Int("mount_list_count", mountListCount),
+		slog.Bool("read_only", stats.Opt.ReadOnly),
+		slog.Int64("cached_dirs", stats.MetadataCache.Dirs),
+		slog.Int64("cached_files", stats.MetadataCache.Files),
+		slog.Duration("dir_cache_ttl", time.Duration(stats.Opt.DirCacheTime)),
+	}
 
 	if c.mountPath != "" {
-		info, statErr := os.Stat(c.mountPath)
-		if statErr != nil {
-			return fmt.Errorf("rclone mount path %q unavailable: %w", c.mountPath, statErr)
+		entry, err := c.verifyOSMount(ctx, c.mountPath)
+		if err != nil {
+			return err
 		}
-		if !info.IsDir() {
-			return fmt.Errorf("rclone mount path %q is not a directory", c.mountPath)
+		if err := c.verifyMountAccessible(ctx, c.mountPath); err != nil {
+			return err
 		}
+		attrs = append(attrs,
+			slog.String("mount_path", entry.MountPoint),
+			slog.String("fs_type", entry.FSType),
+			slog.String("mount_source", entry.Source),
+		)
 	}
+
+	c.logger.Debug("rclone health check passed", attrs...)
 	return nil
 }
 
-// Forget invalidates the VFS directory cache for the given object keys (or the root cache if empty).
+// ListVFS returns the active VFS identifiers reported by POST /vfs/list.
+func (c *RcloneClient) ListVFS(ctx context.Context) ([]string, error) {
+	body, err := c.post(ctx, "/vfs/list", map[string]any{})
+	if err != nil {
+		return nil, fmt.Errorf("rclone vfs/list: %w", err)
+	}
+	var resp struct {
+		VFSes []string `json:"vfses"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode rclone vfs/list response: %w", err)
+	}
+	return resp.VFSes, nil
+}
+
+// GetVFSStats queries POST /vfs/stats for the explicit VFS identifier.
+func (c *RcloneClient) GetVFSStats(ctx context.Context, vfsName string) (*VFSStats, error) {
+	if strings.TrimSpace(vfsName) == "" {
+		return nil, errors.New("rclone vfs name is required for vfs/stats")
+	}
+	body, err := c.post(ctx, "/vfs/stats", map[string]any{"fs": vfsName})
+	if err != nil {
+		return nil, fmt.Errorf("rclone vfs/stats for %q: %w", vfsName, err)
+	}
+	var stats VFSStats
+	if err := json.Unmarshal(body, &stats); err != nil {
+		return nil, fmt.Errorf("decode rclone vfs/stats response for %q: %w", vfsName, err)
+	}
+	return &stats, nil
+}
+
+func (c *RcloneClient) verifyAndSelectVFS(ctx context.Context) (string, error) {
+	vfses, err := c.ListVFS(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(vfses) == 0 {
+		return "", errors.New("rclone reports no active VFS instances")
+	}
+	if c.vfsName != "" {
+		for _, v := range vfses {
+			if v == c.vfsName {
+				return v, nil
+			}
+		}
+		return "", fmt.Errorf("expected rclone VFS %q not found (available: %s)", c.vfsName, strings.Join(vfses, ", "))
+	}
+	if len(vfses) > 1 {
+		return "", fmt.Errorf("multiple rclone VFS instances active (%s); set RCLONE_VFS_NAME explicitly", strings.Join(vfses, ", "))
+	}
+	return vfses[0], nil
+}
+
+func (c *RcloneClient) resolveVFSForOperation(ctx context.Context) (string, error) {
+	if c.vfsName != "" {
+		return c.vfsName, nil
+	}
+	c.mu.RLock()
+	cached := c.resolvedVFS
+	c.mu.RUnlock()
+	if cached != "" {
+		return cached, nil
+	}
+	selected, err := c.verifyAndSelectVFS(ctx)
+	if err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	c.resolvedVFS = selected
+	c.mu.Unlock()
+	return selected, nil
+}
+
+// Forget invalidates the VFS directory cache for the given object keys (or the root cache if empty)
+// using the explicit VFS identifier.
 func (c *RcloneClient) Forget(ctx context.Context, objectKeys []string) error {
-	payload := make(map[string]any)
+	vfsName, err := c.resolveVFSForOperation(ctx)
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{"fs": vfsName}
 	if len(objectKeys) > 0 {
 		dirs := uniqueDirs(objectKeys, c.r2Prefix)
 		for i, d := range dirs {
@@ -104,17 +267,24 @@ func (c *RcloneClient) Forget(ctx context.Context, objectKeys []string) error {
 		}
 	}
 	if _, err := c.post(ctx, "/vfs/forget", payload); err != nil {
-		return fmt.Errorf("rclone vfs/forget: %w", err)
+		return fmt.Errorf("rclone vfs/forget for %q: %w", vfsName, err)
 	}
 	return nil
 }
 
-// Refresh asks rclone to refresh the VFS directory cache for the affected directories.
+// Refresh asks rclone to refresh the VFS directory cache for the affected directories
+// using the explicit VFS identifier.
 func (c *RcloneClient) Refresh(ctx context.Context, objectKeys []string) error {
-	payload := map[string]any{"recursive": true}
+	vfsName, err := c.resolveVFSForOperation(ctx)
+	if err != nil {
+		return err
+	}
+	payload := map[string]any{
+		"fs":        vfsName,
+		"recursive": true,
+	}
 	if len(objectKeys) > 0 {
 		dirs := uniqueDirs(objectKeys, c.r2Prefix)
-		payload = make(map[string]any)
 		for i, d := range dirs {
 			key := "dir"
 			if i > 0 {
@@ -122,16 +292,15 @@ func (c *RcloneClient) Refresh(ctx context.Context, objectKeys []string) error {
 			}
 			payload[key] = d
 		}
-		payload["recursive"] = true
 	}
 	if _, err := c.post(ctx, "/vfs/refresh", payload); err != nil {
-		return fmt.Errorf("rclone vfs/refresh: %w", err)
+		return fmt.Errorf("rclone vfs/refresh for %q: %w", vfsName, err)
 	}
 	return nil
 }
 
 // ConfirmPathState checks on disk (when RCLONE_MOUNT_PATH is configured) whether an object key
-// is visible or absent. If RCLONE_MOUNT_PATH is empty, it returns nil immediately.
+// is visible or absent, using a bounded timeout. If RCLONE_MOUNT_PATH is empty, it returns nil.
 func (c *RcloneClient) ConfirmPathState(ctx context.Context, objectKey string, expectExists bool) error {
 	if c.mountPath == "" {
 		return nil
@@ -147,7 +316,13 @@ func (c *RcloneClient) ConfirmPathState(ctx context.Context, objectKey string, e
 		return fmt.Errorf("resolved mount path escapes mount root")
 	}
 
-	_, err := os.Stat(cleanFull)
+	err := runWithTimeout(ctx, c.fsCheckTimeout, func() error {
+		_, statErr := os.Stat(cleanFull)
+		return statErr
+	})
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return fmt.Errorf("stat mount object %q timed out or cancelled: %w", rel, err)
+	}
 	if expectExists && err != nil {
 		return fmt.Errorf("expected object %q to be visible in mount: %w", rel, err)
 	}
@@ -158,6 +333,135 @@ func (c *RcloneClient) ConfirmPathState(ctx context.Context, objectKey string, e
 		return fmt.Errorf("stat mount object %q: %w", rel, err)
 	}
 	return nil
+}
+
+func (c *RcloneClient) verifyOSMount(ctx context.Context, mountPath string) (*MountInfoEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cleanTarget := filepath.Clean(mountPath)
+	f, err := os.Open(c.mountInfoPath)
+	if err != nil {
+		return nil, fmt.Errorf("open mountinfo %q: %w", c.mountInfoPath, err)
+	}
+	defer f.Close()
+
+	entries, err := parseMountInfo(f)
+	if err != nil {
+		return nil, fmt.Errorf("parse mountinfo %q: %w", c.mountInfoPath, err)
+	}
+	var matched *MountInfoEntry
+	for i := range entries {
+		if filepath.Clean(entries[i].MountPoint) == cleanTarget {
+			e := entries[i]
+			matched = &e
+		}
+	}
+	if matched == nil {
+		return nil, fmt.Errorf("rclone mount path %q is not an active mount in %s", cleanTarget, c.mountInfoPath)
+	}
+	return matched, nil
+}
+
+func (c *RcloneClient) verifyMountAccessible(ctx context.Context, mountPath string) error {
+	cleanTarget := filepath.Clean(mountPath)
+	err := runWithTimeout(ctx, c.fsCheckTimeout, func() error {
+		info, statErr := os.Stat(cleanTarget)
+		if statErr != nil {
+			return fmt.Errorf("stat rclone mount path %q: %w", cleanTarget, statErr)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("rclone mount path %q is not a directory", cleanTarget)
+		}
+		dir, openErr := os.Open(cleanTarget)
+		if openErr != nil {
+			return fmt.Errorf("open rclone mount path %q: %w", cleanTarget, openErr)
+		}
+		defer dir.Close()
+		if _, readErr := dir.ReadDir(1); readErr != nil && !errors.Is(readErr, io.EOF) {
+			return fmt.Errorf("read rclone mount path %q: %w", cleanTarget, readErr)
+		}
+		return nil
+	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("rclone mount path %q accessibility check timed out after %s", cleanTarget, c.fsCheckTimeout)
+	}
+	return err
+}
+
+func runWithTimeout(ctx context.Context, timeout time.Duration, fn func() error) error {
+	checkCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- fn()
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-checkCtx.Done():
+		return checkCtx.Err()
+	}
+}
+
+// parseMountInfo parses Linux /proc/self/mountinfo lines according to proc(5).
+func parseMountInfo(r io.Reader) ([]MountInfoEntry, error) {
+	var entries []MountInfoEntry
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			continue
+		}
+		before, after, ok := strings.Cut(line, " - ")
+		if !ok {
+			continue
+		}
+		leftFields := strings.Fields(before)
+		rightFields := strings.Fields(after)
+		if len(leftFields) < 5 || len(rightFields) < 1 {
+			continue
+		}
+		entry := MountInfoEntry{
+			MountPoint: unescapeMountInfoPath(leftFields[4]),
+			FSType:     rightFields[0],
+		}
+		if len(rightFields) >= 2 {
+			entry.Source = unescapeMountInfoPath(rightFields[1])
+		}
+		entries = append(entries, entry)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// unescapeMountInfoPath decodes octal escapes (e.g. \040 for space) used in /proc/self/mountinfo.
+func unescapeMountInfoPath(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if isOctalDigit(s[i+1]) && isOctalDigit(s[i+2]) && isOctalDigit(s[i+3]) {
+				val := (s[i+1]-'0')*64 + (s[i+2]-'0')*8 + (s[i+3] - '0')
+				b.WriteByte(val)
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isOctalDigit(c byte) bool {
+	return c >= '0' && c <= '7'
 }
 
 func (c *RcloneClient) post(ctx context.Context, endpoint string, payload map[string]any) ([]byte, error) {

@@ -304,50 +304,134 @@ func (w *Worker) runOnce(ctx context.Context) {
 }
 
 func (w *Worker) executeSync(ctx context.Context, reason string, paths []string) error {
-	if err := w.rclone.CheckAvailable(ctx); err != nil {
-		return err
-	}
+	syncStart := w.now()
+	w.logger.Info("gallery sync stage started",
+		slog.String("stage", "start"),
+		slog.String("reason", reason),
+		slog.Int("affected_paths", len(paths)),
+	)
 
-	if err := w.rclone.Forget(ctx, paths); err != nil {
+	stageStart := w.now()
+	if err := w.rclone.CheckAvailable(ctx); err != nil {
+		w.logger.Warn("gallery sync stage failed",
+			slog.String("stage", "rclone_health_check"),
+			slog.String("reason", reason),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+			slog.String("error", err.Error()),
+		)
 		return err
 	}
+	w.logger.Info("gallery sync stage passed",
+		slog.String("stage", "rclone_health_check"),
+		slog.String("reason", reason),
+		slog.Duration("duration", w.now().Sub(stageStart)),
+	)
+
+	stageStart = w.now()
+	if err := w.rclone.Forget(ctx, paths); err != nil {
+		w.logger.Warn("gallery sync stage failed",
+			slog.String("stage", "rclone_vfs_forget"),
+			slog.String("reason", reason),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+			slog.String("error", err.Error()),
+		)
+		return err
+	}
+	w.logger.Info("gallery sync stage passed",
+		slog.String("stage", "rclone_vfs_forget"),
+		slog.String("reason", reason),
+		slog.Int("affected_paths", len(paths)),
+		slog.Duration("duration", w.now().Sub(stageStart)),
+	)
+
 	// Best-effort refresh so newly uploaded files appear promptly in the mount.
+	stageStart = w.now()
 	if err := w.rclone.Refresh(ctx, paths); err != nil {
-		w.logger.Debug("rclone vfs/refresh returned error after forget", slog.String("error", err.Error()))
+		w.logger.Warn("gallery sync stage warning: vfs/refresh failed after forget",
+			slog.String("stage", "rclone_vfs_refresh"),
+			slog.String("reason", reason),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+			slog.String("error", err.Error()),
+		)
+	} else {
+		w.logger.Info("gallery sync stage passed",
+			slog.String("stage", "rclone_vfs_refresh"),
+			slog.String("reason", reason),
+			slog.Int("affected_paths", len(paths)),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+		)
 	}
 
 	// Best-effort mount visibility confirmation (only active when RCLONE_MOUNT_PATH is set).
-	if len(paths) > 0 && reason != "delete" {
+	if len(paths) > 0 {
+		stageStart = w.now()
+		expectExists := reason != "delete"
 		sampleLimit := len(paths)
 		if sampleLimit > 20 {
 			sampleLimit = 20
 		}
 		for _, p := range paths[:sampleLimit] {
-			if err := w.rclone.ConfirmPathState(ctx, p, true); err != nil {
+			if err := w.rclone.ConfirmPathState(ctx, p, expectExists); err != nil {
+				w.logger.Warn("gallery sync stage failed",
+					slog.String("stage", "mount_confirm"),
+					slog.String("reason", reason),
+					slog.Bool("expect_exists", expectExists),
+					slog.Duration("duration", w.now().Sub(stageStart)),
+					slog.String("error", err.Error()),
+				)
 				return err
 			}
 		}
-	} else if len(paths) > 0 && reason == "delete" {
-		sampleLimit := len(paths)
-		if sampleLimit > 20 {
-			sampleLimit = 20
-		}
-		for _, p := range paths[:sampleLimit] {
-			if err := w.rclone.ConfirmPathState(ctx, p, false); err != nil {
-				return err
-			}
-		}
+		w.logger.Info("gallery sync stage passed",
+			slog.String("stage", "mount_confirm"),
+			slog.String("reason", reason),
+			slog.Int("checked_paths", sampleLimit),
+			slog.Bool("expect_exists", expectExists),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+		)
 	}
 
 	// Avoid overlapping Immich library scans when the API supports checking queue state.
+	stageStart = w.now()
 	running, supported, err := w.immich.IsLibraryScanRunning(ctx)
 	if err != nil {
-		w.logger.Debug("immich overlap check failed; proceeding with scan", slog.String("error", err.Error()))
+		w.logger.Debug("immich overlap check failed; proceeding with scan",
+			slog.String("stage", "immich_overlap_check"),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+			slog.String("error", err.Error()),
+		)
 	} else if supported && running {
+		w.logger.Info("gallery sync stage deferred: immich scan already running",
+			slog.String("stage", "immich_overlap_check"),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+		)
 		return errScanInProgress
+	} else {
+		w.logger.Info("gallery sync stage passed",
+			slog.String("stage", "immich_overlap_check"),
+			slog.Bool("supported", supported),
+			slog.Bool("running", running),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+		)
 	}
 
-	return w.immich.ScanLibrary(ctx)
+	stageStart = w.now()
+	if err := w.immich.ScanLibrary(ctx); err != nil {
+		w.logger.Warn("gallery sync stage failed",
+			slog.String("stage", "immich_scan"),
+			slog.String("reason", reason),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+			slog.String("error", err.Error()),
+		)
+		return err
+	}
+	w.logger.Info("gallery sync stage passed",
+		slog.String("stage", "immich_scan"),
+		slog.String("reason", reason),
+		slog.Duration("stage_duration", w.now().Sub(stageStart)),
+		slog.Duration("total_duration", w.now().Sub(syncStart)),
+	)
+	return nil
 }
 
 var errScanInProgress = &retryableError{msg: "immich library scan already in progress"}

@@ -49,6 +49,7 @@ type Config struct {
 	RcloneRCUsername string
 	RcloneRCPassword string
 	RcloneMountPath  string
+	RcloneVFSName    string
 
 	AdminUsername      string
 	AdminPasswordHash  string
@@ -106,7 +107,8 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("immich_library_id", c.ImmichLibraryID),
 		slog.String("rclone_rc_url", c.RcloneRCURL),
 		slog.Bool("rclone_auth_configured", c.RcloneRCUsername != ""),
-		slog.Bool("rclone_mount_path_configured", c.RcloneMountPath != ""),
+		slog.String("rclone_mount_path", c.RcloneMountPath),
+		slog.String("rclone_vfs_name", c.RcloneVFSName),
 		slog.String("admin_username", c.AdminUsername),
 		slog.Duration("session_ttl", c.SessionTTL),
 		slog.Bool("cookie_secure", c.CookieSecure),
@@ -269,6 +271,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		RcloneRCUsername: get("RCLONE_RC_USERNAME", ""),
 		RcloneRCPassword: get("RCLONE_RC_PASSWORD", ""),
 		RcloneMountPath:  get("RCLONE_MOUNT_PATH", ""),
+		RcloneVFSName:    get("RCLONE_VFS_NAME", ""),
 
 		AdminUsername:     get("ADMIN_USERNAME", "admin"),
 		AdminPasswordHash: require("ADMIN_PASSWORD_HASH"),

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,6 +18,18 @@ import (
 
 	"photo-vault/internal/store"
 )
+
+func writeFakeMountInfo(t *testing.T, mountDir, fsType, source string) string {
+	t.Helper()
+	escapedMount := strings.ReplaceAll(mountDir, " ", `\040`)
+	escapedSource := strings.ReplaceAll(source, " ", `\040`)
+	line := "101 25 0:55 / " + escapedMount + " ro,nosuid,nodev,relatime shared:42 - " + fsType + " " + escapedSource + " rw,user_id=0,group_id=0\n"
+	p := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
 
 func TestRcloneClient(t *testing.T) {
 	mountDir := t.TempDir()
@@ -27,8 +40,13 @@ func TestRcloneClient(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(imgPath, "test.jpg"), []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	mountInfoFile := writeFakeMountInfo(t, mountDir, "fuse.rclone", "r2:galleries")
 
-	var forgetBody map[string]any
+	var (
+		statsBody   map[string]any
+		forgetBody  map[string]any
+		refreshBody map[string]any
+	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
 		if !ok || user != "rcuser" || pass != "rcpass" {
@@ -39,11 +57,18 @@ func TestRcloneClient(t *testing.T) {
 		case "/rc/noop":
 			_, _ = w.Write([]byte(`{}`))
 		case "/mount/listmounts":
-			_, _ = w.Write([]byte(`{"mountPoints":[{"MountPoint":"` + mountDir + `","Fs":"r2:bucket"}]}`))
+			// Simulate CLI/systemd-created mount where mount/listmounts returns empty.
+			_, _ = w.Write([]byte(`{"mountPoints":[]}`))
+		case "/vfs/list":
+			_, _ = w.Write([]byte(`{"vfses":["r2:galleries"]}`))
+		case "/vfs/stats":
+			_ = json.NewDecoder(r.Body).Decode(&statsBody)
+			_, _ = w.Write([]byte(`{"fs":"r2:galleries","metadataCache":{"dirs":3,"files":219},"opt":{"ReadOnly":true,"DirCacheTime":60000000000}}`))
 		case "/vfs/forget":
 			_ = json.NewDecoder(r.Body).Decode(&forgetBody)
 			_, _ = w.Write([]byte(`{"forgotten":["2026/12"]}`))
 		case "/vfs/refresh":
+			_ = json.NewDecoder(r.Body).Decode(&refreshBody)
 			_, _ = w.Write([]byte(`{"result":{"2026/12":"OK"}}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -52,22 +77,33 @@ func TestRcloneClient(t *testing.T) {
 	defer ts.Close()
 
 	client := NewRcloneClient(RcloneConfig{
-		BaseURL:   ts.URL,
-		Username:  "rcuser",
-		Password:  "rcpass",
-		MountPath: mountDir,
-		R2Prefix:  "galleries/personal/",
+		BaseURL:       ts.URL,
+		Username:      "rcuser",
+		Password:      "rcpass",
+		MountPath:     mountDir,
+		VFSName:       "r2:galleries",
+		R2Prefix:      "galleries/personal/",
+		MountInfoPath: mountInfoFile,
 	})
 
 	ctx := context.Background()
 	if err := client.CheckAvailable(ctx); err != nil {
-		t.Fatalf("CheckAvailable failed: %v", err)
+		t.Fatalf("CheckAvailable failed with empty mount/listmounts: %v", err)
+	}
+	if statsBody["fs"] != "r2:galleries" {
+		t.Fatalf("expected vfs/stats fs=r2:galleries, got %v", statsBody)
 	}
 	if err := client.Forget(ctx, []string{"galleries/personal/2026/12/test.jpg"}); err != nil {
 		t.Fatalf("Forget failed: %v", err)
 	}
-	if forgetBody["dir"] != "2026/12" {
-		t.Fatalf("expected dir=2026/12, got %v", forgetBody)
+	if forgetBody["fs"] != "r2:galleries" || forgetBody["dir"] != "2026/12" {
+		t.Fatalf("expected fs=r2:galleries and dir=2026/12, got %v", forgetBody)
+	}
+	if err := client.Refresh(ctx, []string{"galleries/personal/2026/12/test.jpg"}); err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	if refreshBody["fs"] != "r2:galleries" || refreshBody["dir"] != "2026/12" || refreshBody["recursive"] != true {
+		t.Fatalf("unexpected vfs/refresh body: %v", refreshBody)
 	}
 	if err := client.ConfirmPathState(ctx, "galleries/personal/2026/12/test.jpg", true); err != nil {
 		t.Fatalf("ConfirmPathState exists failed: %v", err)
@@ -75,6 +111,268 @@ func TestRcloneClient(t *testing.T) {
 	if err := client.ConfirmPathState(ctx, "galleries/personal/2026/12/missing.jpg", false); err != nil {
 		t.Fatalf("ConfirmPathState absent failed: %v", err)
 	}
+}
+
+func TestRcloneVFSSelectionAndHealthErrors(t *testing.T) {
+	mountDir := t.TempDir()
+	healthyMountInfo := writeFakeMountInfo(t, mountDir, "fuse.rclone", "r2:galleries")
+	emptyMountInfo := filepath.Join(t.TempDir(), "mountinfo")
+	if err := os.WriteFile(emptyMountInfo, []byte("25 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name          string
+		vfsListJSON   string
+		statsStatus   int
+		statsJSON     string
+		cfgVFSName    string
+		mountPath     string
+		mountInfoFile string
+		wantErr       string
+		wantStatsFS   string
+	}{
+		{
+			name:          "single VFS auto-selected when RCLONE_VFS_NAME empty",
+			vfsListJSON:   `{"vfses":["r2:galleries"]}`,
+			statsStatus:   http.StatusOK,
+			statsJSON:     `{"fs":"r2:galleries","metadataCache":{"dirs":3,"files":219},"opt":{"ReadOnly":true,"DirCacheTime":60000000000}}`,
+			mountPath:     mountDir,
+			mountInfoFile: healthyMountInfo,
+			wantStatsFS:   "r2:galleries",
+		},
+		{
+			name:          "explicit VFS selected among multiple instances",
+			vfsListJSON:   `{"vfses":["r2:other","r2:galleries"]}`,
+			statsStatus:   http.StatusOK,
+			statsJSON:     `{"fs":"r2:galleries","opt":{"ReadOnly":true}}`,
+			cfgVFSName:    "r2:galleries",
+			mountPath:     mountDir,
+			mountInfoFile: healthyMountInfo,
+			wantStatsFS:   "r2:galleries",
+		},
+		{
+			name:          "multiple VFS instances rejected without explicit name",
+			vfsListJSON:   `{"vfses":["r2:galleries","r2:backups"]}`,
+			statsStatus:   http.StatusOK,
+			statsJSON:     `{}`,
+			mountPath:     mountDir,
+			mountInfoFile: healthyMountInfo,
+			wantErr:       "multiple rclone VFS instances",
+		},
+		{
+			name:          "expected VFS missing",
+			vfsListJSON:   `{"vfses":["r2:other"]}`,
+			statsStatus:   http.StatusOK,
+			statsJSON:     `{}`,
+			cfgVFSName:    "r2:galleries",
+			mountPath:     mountDir,
+			mountInfoFile: healthyMountInfo,
+			wantErr:       `expected rclone VFS "r2:galleries" not found`,
+		},
+		{
+			name:          "no active VFS instances",
+			vfsListJSON:   `{"vfses":[]}`,
+			statsStatus:   http.StatusOK,
+			statsJSON:     `{}`,
+			mountPath:     mountDir,
+			mountInfoFile: healthyMountInfo,
+			wantErr:       "no active VFS instances",
+		},
+		{
+			name:          "vfs/stats failure",
+			vfsListJSON:   `{"vfses":["r2:galleries"]}`,
+			statsStatus:   http.StatusInternalServerError,
+			statsJSON:     `{"error":"vfs error"}`,
+			cfgVFSName:    "r2:galleries",
+			mountPath:     mountDir,
+			mountInfoFile: healthyMountInfo,
+			wantErr:       "vfs/stats",
+		},
+		{
+			name:          "mount path not present in mountinfo",
+			vfsListJSON:   `{"vfses":["r2:galleries"]}`,
+			statsStatus:   http.StatusOK,
+			statsJSON:     `{"fs":"r2:galleries"}`,
+			cfgVFSName:    "r2:galleries",
+			mountPath:     mountDir,
+			mountInfoFile: emptyMountInfo,
+			wantErr:       "not an active mount",
+		},
+		{
+			name:          "mount path directory inaccessible",
+			vfsListJSON:   `{"vfses":["r2:galleries"]}`,
+			statsStatus:   http.StatusOK,
+			statsJSON:     `{"fs":"r2:galleries"}`,
+			cfgVFSName:    "r2:galleries",
+			mountPath:     filepath.Join(t.TempDir(), "does-not-exist"),
+			mountInfoFile: "",
+			wantErr:       "not an active mount",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotStatsFS string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/rc/noop":
+					_, _ = w.Write([]byte(`{}`))
+				case "/mount/listmounts":
+					_, _ = w.Write([]byte(`{"mountPoints":[]}`))
+				case "/vfs/list":
+					_, _ = w.Write([]byte(tc.vfsListJSON))
+				case "/vfs/stats":
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					gotStatsFS, _ = body["fs"].(string)
+					w.WriteHeader(tc.statsStatus)
+					_, _ = w.Write([]byte(tc.statsJSON))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer ts.Close()
+
+			mi := tc.mountInfoFile
+			if mi == "" {
+				mi = writeFakeMountInfo(t, tc.mountPath, "fuse.rclone", "r2:galleries")
+				if tc.name == "mount path directory inaccessible" {
+					mi = emptyMountInfo
+				}
+			}
+
+			client := NewRcloneClient(RcloneConfig{
+				BaseURL:       ts.URL,
+				MountPath:     tc.mountPath,
+				VFSName:       tc.cfgVFSName,
+				MountInfoPath: mi,
+			})
+
+			err := client.CheckAvailable(context.Background())
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantStatsFS != "" && gotStatsFS != tc.wantStatsFS {
+				t.Fatalf("expected vfs/stats fs=%q, got %q", tc.wantStatsFS, gotStatsFS)
+			}
+		})
+	}
+}
+
+func TestRcloneAccessibilityTimeoutAndUnreadableDir(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "missing")
+	mountInfo := writeFakeMountInfo(t, missingDir, "fuse.rclone", "r2:galleries")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rc/noop":
+			_, _ = w.Write([]byte(`{}`))
+		case "/mount/listmounts":
+			_, _ = w.Write([]byte(`{"mountPoints":[]}`))
+		case "/vfs/list":
+			_, _ = w.Write([]byte(`{"vfses":["r2:galleries"]}`))
+		case "/vfs/stats":
+			_, _ = w.Write([]byte(`{"fs":"r2:galleries"}`))
+		}
+	}))
+	defer ts.Close()
+
+	client := NewRcloneClient(RcloneConfig{
+		BaseURL:        ts.URL,
+		MountPath:      missingDir,
+		VFSName:        "r2:galleries",
+		MountInfoPath:  mountInfo,
+		FSCheckTimeout: 50 * time.Millisecond,
+	})
+	if err := client.CheckAvailable(context.Background()); err == nil || !strings.Contains(err.Error(), "stat rclone mount path") {
+		t.Fatalf("expected stat error for missing mounted path, got %v", err)
+	}
+
+	err := runWithTimeout(context.Background(), 30*time.Millisecond, func() error {
+		time.Sleep(250 * time.Millisecond)
+		return nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestParseMountInfoEscapesAndStackedMounts(t *testing.T) {
+	raw := strings.Join([]string{
+		"25 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw",
+		`90 25 0:50 / /mnt/immich\040r2 ro,nosuid shared:40 - fuse.rclone r2:old rw`,
+		`91 90 0:51 / /mnt/immich\040r2 ro,nosuid shared:41 - fuse.rclone r2:galleries rw`,
+	}, "\n")
+	entries, err := parseMountInfo(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("parseMountInfo failed: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d", len(entries))
+	}
+	if entries[2].MountPoint != "/mnt/immich r2" || entries[2].FSType != "fuse.rclone" || entries[2].Source != "r2:galleries" {
+		t.Fatalf("unexpected last entry: %+v", entries[2])
+	}
+}
+
+func TestWorkerBlocksScanWhenUnhealthyAndRecoversPersistedFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed SQLite with a previously failed gallery sync state (simulating restart after fix).
+	past := time.Now().UTC().Add(-10 * time.Second)
+	if err := st.SaveGallerySyncState(ctx, store.GallerySyncState{
+		Pending:             true,
+		PendingReason:       "manual",
+		LastScanRequestedAt: &past,
+		LastError:           "rclone reports no active mount points",
+		ConsecutiveFailures: 3,
+		NextAttemptAt:       &past,
+		UpdatedAt:           past,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rc := &fakeRclone{availableErr: errors.New("mount unavailable")}
+	im := &fakeImmich{}
+
+	w := NewWorker(st, rc, im, logger, 50*time.Millisecond)
+	w.SetRetryBounds(40*time.Millisecond, 100*time.Millisecond)
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// While unhealthy, Immich scan must NOT run.
+	waitFor(t, 2*time.Second, func() bool {
+		return w.Status().ConsecutiveFailures >= 4
+	})
+	if im.scanCalls.Load() != 0 {
+		t.Fatalf("expected 0 immich scans while mount unhealthy, got %d", im.scanCalls.Load())
+	}
+
+	// Once mount becomes healthy, previously failed request recovers automatically.
+	rc.setAvailableErr(nil)
+	waitFor(t, 2*time.Second, func() bool {
+		s := w.Status()
+		return im.scanCalls.Load() == 1 && !s.Pending && s.ConsecutiveFailures == 0 && s.LastError == "" && s.LastScanCompletedAt != nil
+	})
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	w.Stop(stopCtx)
 }
 
 func TestImmichClient(t *testing.T) {

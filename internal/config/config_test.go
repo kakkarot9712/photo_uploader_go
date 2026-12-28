@@ -19,6 +19,8 @@ func validEnv() map[string]string {
 		"IMMICH_API_KEY":       "immich-secret-key",
 		"IMMICH_LIBRARY_ID":    "lib-uuid-123",
 		"RCLONE_RC_URL":        "http://127.0.0.1:5572/",
+		"RCLONE_MOUNT_PATH":    "/mnt/immich-r2",
+		"RCLONE_VFS_NAME":      "r2:galleries",
 		"ADMIN_USERNAME":       "admin",
 		"ADMIN_PASSWORD_HASH":  "$argon2id$v=19$m=32768,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g",
 		"SESSION_SECRET":       strings.Repeat("s", 32),
@@ -45,6 +47,12 @@ func TestLoadFromLookupValid(t *testing.T) {
 	}
 	if cfg.RcloneRCURL != "http://127.0.0.1:5572" {
 		t.Fatalf("expected trimmed rclone url, got %q", cfg.RcloneRCURL)
+	}
+	if cfg.RcloneMountPath != "/mnt/immich-r2" {
+		t.Fatalf("expected mount path /mnt/immich-r2, got %q", cfg.RcloneMountPath)
+	}
+	if cfg.RcloneVFSName != "r2:galleries" {
+		t.Fatalf("expected vfs name r2:galleries, got %q", cfg.RcloneVFSName)
 	}
 	if cfg.R2Region != "auto" {
 		t.Fatalf("expected default region auto, got %q", cfg.R2Region)

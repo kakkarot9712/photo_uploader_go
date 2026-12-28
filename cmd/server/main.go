@@ -126,8 +126,10 @@ func runServer() error {
 		Username:  cfg.RcloneRCUsername,
 		Password:  cfg.RcloneRCPassword,
 		MountPath: cfg.RcloneMountPath,
+		VFSName:   cfg.RcloneVFSName,
 		R2Prefix:  cfg.R2Prefix,
 		Timeout:   cfg.HTTPRequestTimeout,
+		Logger:    logger,
 	})
 
 	immichClient := gallery.NewImmichClient(gallery.ImmichConfig{
