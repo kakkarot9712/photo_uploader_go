@@ -12,6 +12,12 @@ import { api } from '../../api/endpoints';
 import { useToast } from '../../hooks/useToast';
 import type { AppMetaResponse, PresignedFile } from '../../types/api';
 import {
+  extractRelativeFolder,
+  joinFolderPrefixes,
+  normalizeFolderPrefix,
+  type PickedFile,
+} from '../../platform/file-picker';
+import {
   DEFAULT_MAX_BATCH_SIZE,
   validatePhotoFile,
 } from '../../utils/upload-policy';
@@ -35,6 +41,7 @@ export type QueueItemState =
 export interface UploadQueueItem {
   id: string;
   file: File;
+  folder?: string;
   contentType: string;
   size: number;
   state: QueueItemState;
@@ -63,7 +70,11 @@ interface UploadQueueContextValue {
     failed: number;
     cancelled: number;
   };
-  enqueueFiles: (files: File[], meta?: AppMetaResponse | null) => void;
+  enqueueFiles: (
+    files: Array<File | PickedFile>,
+    meta?: AppMetaResponse | null,
+    targetFolder?: string,
+  ) => void;
   startUploads: (concurrency: number, meta?: AppMetaResponse | null) => Promise<void>;
   cancelItem: (id: string) => void;
   cancelAll: () => void;
@@ -112,18 +123,30 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
   );
 
   const enqueueFiles = useCallback(
-    (files: File[], meta?: AppMetaResponse | null) => {
-      const additions: UploadQueueItem[] = files.map((file) => {
+    (files: Array<File | PickedFile>, meta?: AppMetaResponse | null, targetFolder?: string) => {
+      const baseNorm = normalizeFolderPrefix(targetFolder);
+      if (baseNorm.error) {
+        showToast(baseNorm.error, 'error');
+        return;
+      }
+      const additions: UploadQueueItem[] = files.map((entry) => {
+        const isPicked = !(entry instanceof File);
+        const file = isPicked ? entry.file : entry;
+        const rawRel = isPicked ? entry.folder : extractRelativeFolder(file);
+        const relNorm = normalizeFolderPrefix(rawRel);
+        const resolvedFolder = relNorm.error ? '' : joinFolderPrefixes(baseNorm.value, relNorm.value);
         const validation = validatePhotoFile(file, meta);
+        const error = relNorm.error ?? (validation.valid ? undefined : validation.error);
         return {
           id: makeLocalId(),
           file,
+          folder: resolvedFolder || undefined,
           contentType: validation.contentType,
           size: file.size,
-          state: validation.valid ? 'queued' : 'failed',
+          state: error ? 'failed' : 'queued',
           loaded: 0,
           speedBps: 0,
-          error: validation.valid ? undefined : validation.error,
+          error,
         };
       });
       updateItems((prev) => [...prev, ...additions]);
@@ -292,6 +315,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
                 filename: it.file.name,
                 contentType: it.contentType,
                 size: it.size,
+                ...(it.folder ? { folder: it.folder } : {}),
               })),
             );
           } catch (err) {
@@ -332,6 +356,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
             queryClient.invalidateQueries({ queryKey: ['storage-usage'] }),
             queryClient.invalidateQueries({ queryKey: ['gallery-status'] }),
             queryClient.invalidateQueries({ queryKey: ['photos'] }),
+            queryClient.invalidateQueries({ queryKey: ['photo-folders'] }),
           ]);
         }
       } finally {
@@ -411,6 +436,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
                 filename: it.file.name,
                 contentType: it.contentType,
                 size: it.size,
+                ...(it.folder ? { folder: it.folder } : {}),
               })),
             );
             const uploadedMap = new Map<string, string>();
@@ -445,6 +471,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
             queryClient.invalidateQueries({ queryKey: ['storage-usage'] }),
             queryClient.invalidateQueries({ queryKey: ['gallery-status'] }),
             queryClient.invalidateQueries({ queryKey: ['photos'] }),
+            queryClient.invalidateQueries({ queryKey: ['photo-folders'] }),
           ]);
         }
       } finally {

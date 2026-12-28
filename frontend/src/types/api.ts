@@ -34,6 +34,7 @@ export interface CreateFileRequest {
   filename: string;
   contentType: string;
   size: number;
+  folder?: string;
 }
 
 export interface PresignedFile {

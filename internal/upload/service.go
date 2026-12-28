@@ -59,6 +59,7 @@ type CreateFileRequest struct {
 	Filename    string `json:"filename"`
 	ContentType string `json:"contentType"`
 	Size        int64  `json:"size"`
+	Folder      string `json:"folder,omitempty"`
 }
 
 // PresignedFile describes the presigned upload details returned to the client.
@@ -218,11 +219,16 @@ func (s *Service) CreateBatch(ctx context.Context, files []CreateFileRequest) (*
 		if f.Size > s.cfg.MaxUploadSizeBytes {
 			return nil, &ValidationError{Message: fmt.Sprintf("file[%d]: size %d exceeds maximum %d bytes", i, f.Size, s.cfg.MaxUploadSizeBytes)}
 		}
+		normFolder, err := storage.NormalizeRelativePrefix(f.Folder)
+		if err != nil {
+			return nil, &ValidationError{Message: fmt.Sprintf("file[%d]: %v", i, err)}
+		}
 		batchTotal += f.Size
 		normalized[i] = CreateFileRequest{
 			Filename:    sanitized,
 			ContentType: mt,
 			Size:        f.Size,
+			Folder:      normFolder,
 		}
 	}
 
@@ -254,7 +260,7 @@ func (s *Service) CreateBatch(ctx context.Context, files []CreateFileRequest) (*
 
 	for _, f := range normalized {
 		uploadID := uuid.NewString()
-		objectKey, err := storage.GenerateObjectKey(s.objectStore.Prefix(), f.Filename, f.ContentType, now)
+		objectKey, err := storage.GenerateObjectKeyInFolder(s.objectStore.Prefix(), f.Folder, f.Filename, f.ContentType, now)
 		if err != nil {
 			return nil, fmt.Errorf("generate object key: %w", err)
 		}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -272,5 +273,46 @@ func TestUploadRejectsSpoofedMagicBytesAndWrongSize(t *testing.T) {
 	objStore.mu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected invalid uploaded objects to be deleted, %d remain", remaining)
+	}
+}
+
+func TestCreateBatchWithFolderPrefix(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	objStore := newMemStorage("")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := NewService(st, objStore, nil, logger, Config{
+		MaxUploadSizeBytes: 1024,
+		MaxBatchSize:       5,
+		MaxStorageBytes:    4096,
+		PresignedURLTTL:    10 * time.Minute,
+		AllowedMIMETypes:   []string{"image/jpeg"},
+		UsageCacheTTL:      5 * time.Minute,
+	})
+
+	batch, err := svc.CreateBatch(ctx, []CreateFileRequest{
+		{Filename: "beach.jpg", ContentType: "image/jpeg", Size: 64, Folder: "Trips/Goa"},
+	})
+	if err != nil {
+		t.Fatalf("CreateBatch with folder failed: %v", err)
+	}
+	if !strings.HasPrefix(batch.Files[0].ObjectKey, "Trips/Goa/") {
+		t.Fatalf("expected object key under Trips/Goa/, got %q", batch.Files[0].ObjectKey)
+	}
+
+	if _, err := svc.CreateBatch(ctx, []CreateFileRequest{
+		{Filename: "bad.jpg", ContentType: "image/jpeg", Size: 64, Folder: "../escape"},
+	}); err == nil {
+		t.Fatal("expected traversal folder to fail validation")
+	} else {
+		var valErr *ValidationError
+		if !errors.As(err, &valErr) {
+			t.Fatalf("expected ValidationError, got %T: %v", err, err)
+		}
 	}
 }

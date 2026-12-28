@@ -2,6 +2,7 @@ import { useRef, useState, type DragEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   CheckCircle2,
+  Folder,
   FolderOpen,
   RotateCcw,
   Trash2,
@@ -16,7 +17,13 @@ import { EmptyState } from '../components/EmptyState';
 import { StatusBadge } from '../components/StatusBadge';
 import { useUploadQueue, type QueueItemState } from '../features/uploads/UploadQueueProvider';
 import { useSettings } from '../hooks/useSettings';
-import { extractFilesFromDataTransfer, PHOTO_ACCEPT_ATTR } from '../platform/file-picker';
+import {
+  extractDroppedPickedFiles,
+  extractRelativeFolder,
+  normalizeFolderPrefix,
+  PHOTO_ACCEPT_ATTR,
+  type PickedFile,
+} from '../platform/file-picker';
 import { formatBytes, formatEta, formatSpeed } from '../utils/format';
 
 const STATE_BADGE: Record<QueueItemState, { tone: 'neutral' | 'info' | 'success' | 'danger' | 'warning'; label: string }> = {
@@ -31,7 +38,9 @@ const STATE_BADGE: Record<QueueItemState, { tone: 'neutral' | 'info' | 'success'
 
 export function UploadPage() {
   const inputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
+  const [targetFolder, setTargetFolder] = useState('');
   const { concurrency } = useSettings();
   const {
     items,
@@ -59,15 +68,24 @@ export function UploadPage() {
     staleTime: 10 * 60 * 1000,
   });
 
-  const handleFiles = (files: File[]) => {
+  const foldersQuery = useQuery({
+    queryKey: ['photo-folders'],
+    queryFn: () => api.listPhotos({ delimiter: true, limit: 200 }),
+    staleTime: 60_000,
+  });
+  const existingFolders = foldersQuery.data?.folders ?? [];
+
+  const folderCheck = normalizeFolderPrefix(targetFolder);
+
+  const handleFiles = (files: Array<File | PickedFile>) => {
     if (files.length === 0) return;
-    enqueueFiles(files, meta);
+    enqueueFiles(files, meta, targetFolder);
   };
 
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
-    handleFiles(extractFilesFromDataTransfer(e.dataTransfer));
+    void extractDroppedPickedFiles(e.dataTransfer).then(handleFiles);
   };
 
   const maxSizeMb = meta ? Math.round(meta.maxUploadSizeBytes / (1024 * 1024)) : 100;
@@ -91,6 +109,72 @@ export function UploadPage() {
         )}
       </div>
 
+      {/* Destination folder prefix */}
+      <Card className="p-4">
+        <label
+          htmlFor="upload-folder-prefix"
+          className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300"
+        >
+          <Folder className="h-3.5 w-3.5 text-sky-500" aria-hidden="true" />
+          Destination folder (R2 prefix, optional)
+        </label>
+        <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+          <input
+            id="upload-folder-prefix"
+            list="existing-r2-prefixes"
+            type="text"
+            placeholder="e.g. Trips/Goa"
+            value={targetFolder}
+            onChange={(e) => setTargetFolder(e.target.value)}
+            className="block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 focus:outline-none sm:max-w-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          />
+          {existingFolders.length > 0 && (
+            <datalist id="existing-r2-prefixes">
+              {existingFolders.map((f) => (
+                <option key={f} value={f} />
+              ))}
+            </datalist>
+          )}
+          {targetFolder && (
+            <Button size="sm" variant="ghost" onClick={() => setTargetFolder('')}>
+              Clear
+            </Button>
+          )}
+        </div>
+        {folderCheck.error ? (
+          <p className="mt-1.5 text-xs text-rose-600 dark:text-rose-400">{folderCheck.error}</p>
+        ) : (
+          <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+            {folderCheck.value
+              ? existingFolders.includes(folderCheck.value)
+                ? `Existing prefix "${folderCheck.value}" — new photos will be appended into it.`
+                : `Uploads will use prefix "${folderCheck.value}" (appends if it exists, creates it otherwise).`
+              : 'Leave blank to preserve selected folder names, or store individual photos under YYYY/MM/.'}
+          </p>
+        )}
+        {existingFolders.length > 0 && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Existing:
+            </span>
+            {existingFolders.slice(0, 12).map((f) => (
+              <button
+                key={f}
+                type="button"
+                onClick={() => setTargetFolder(f)}
+                className={`rounded-md border px-2 py-0.5 text-xs font-medium transition-colors ${
+                  folderCheck.value === f
+                    ? 'border-sky-500 bg-sky-50 text-sky-700 dark:border-sky-500 dark:bg-sky-950/60 dark:text-sky-300'
+                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-sky-300 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-sky-700 dark:hover:bg-sky-950/40'
+                }`}
+              >
+                {f}
+              </button>
+            ))}
+          </div>
+        )}
+      </Card>
+
       {/* Dropzone */}
       <div
         onDragOver={(e) => {
@@ -109,11 +193,11 @@ export function UploadPage() {
           <UploadCloud className="h-6 w-6" aria-hidden="true" />
         </div>
         <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-          Drop photos here or select from device
+          Drop photos or folders here
         </h2>
         <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400">
           JPEG, PNG, WebP, HEIC, HEIF, GIF, AVIF, TIFF • Up to {maxSizeMb} MB per file.
-          Files upload directly from your device to R2 without re-encoding.
+          Folder structure is automatically converted into R2 prefixes without re-encoding.
         </p>
         <input
           ref={inputRef}
@@ -127,10 +211,31 @@ export function UploadPage() {
             e.target.value = '';
           }}
         />
+        <input
+          ref={folderInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+          onChange={(e) => {
+            const list = e.target.files
+              ? Array.from(e.target.files).map((file) => ({
+                  file,
+                  folder: extractRelativeFolder(file) || undefined,
+                }))
+              : [];
+            handleFiles(list);
+            e.target.value = '';
+          }}
+        />
         <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
           <Button variant="secondary" onClick={() => inputRef.current?.click()}>
             <FolderOpen className="h-4 w-4" aria-hidden="true" />
             Choose photos
+          </Button>
+          <Button variant="secondary" onClick={() => folderInputRef.current?.click()}>
+            <Folder className="h-4 w-4" aria-hidden="true" />
+            Choose folder
           </Button>
           {counts.queued > 0 && !isRunning && (
             <Button onClick={() => void startUploads(concurrency, meta)}>
@@ -204,7 +309,7 @@ export function UploadPage() {
         <EmptyState
           icon={<UploadCloud className="h-6 w-6" aria-hidden="true" />}
           title="No photos queued"
-          description="Select multiple photos or drag them into the dropzone above to upload originals directly to Cloudflare R2."
+          description="Select photos, choose a folder, or drag folders into the dropzone above to upload originals directly to Cloudflare R2."
         />
       ) : (
         <Card className="divide-y divide-slate-100 overflow-hidden dark:divide-slate-800">
@@ -227,7 +332,13 @@ export function UploadPage() {
                       </p>
                       <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
                     </div>
-                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
+                      {item.folder && (
+                        <span className="font-medium text-sky-700 dark:text-sky-400">
+                          {item.folder}
+                          {' • '}
+                        </span>
+                      )}
                       {formatBytes(item.size)}
                       {item.state === 'uploading' && ` • ${pct}%`}
                       {item.state === 'uploading' &&

@@ -138,4 +138,73 @@ describe('photos & upload pages', () => {
     expect((await screen.findAllByText('Cancelled')).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole('button', { name: /retry sunset\.jpg/i })).toBeInTheDocument();
   });
+
+  it('converts destination folder and folder uploads into R2 prefixes', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/upload');
+
+    let submittedBody: { files: Array<{ filename: string; folder?: string }> } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/auth/session')) {
+          return new Response(
+            JSON.stringify({
+              authenticated: true,
+              username: 'admin',
+              csrfToken: 'csrf-123',
+              expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/meta')) {
+          return new Response(
+            JSON.stringify({
+              version: '1.0.0',
+              maxUploadSizeBytes: 100 * 1024 * 1024,
+              maxBatchSize: 100,
+              maxStorageBytes: 30 * 1024 * 1024 * 1024,
+              allowedMimeTypes: ['image/jpeg'],
+              presignedUrlTtlSeconds: 600,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/uploads/batches') && init?.method === 'POST') {
+          submittedBody = JSON.parse(String(init.body));
+          return new Response(JSON.stringify({ error: { code: 'stop', message: 'stop' } }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }),
+    );
+
+    render(<App />);
+    await screen.findByRole('heading', { name: /upload photos/i });
+
+    const folderPrefixInput = screen.getByLabelText(/destination folder/i);
+    await user.type(folderPrefixInput, 'Trips');
+
+    const folderInput = document.querySelector('input[webkitdirectory]') as HTMLInputElement;
+    const file = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], 'beach.jpg', {
+      type: 'image/jpeg',
+    });
+    Object.defineProperty(file, 'webkitRelativePath', {
+      value: 'Goa/Day1/beach.jpg',
+    });
+    await user.upload(folderInput, file);
+
+    expect(await screen.findByText('beach.jpg')).toBeInTheDocument();
+    expect(screen.getByText(/Trips\/Goa\/Day1\//)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /upload 1 photo/i }));
+    await waitFor(() => {
+      expect(submittedBody).not.toBeNull();
+    });
+    expect(submittedBody!.files[0].folder).toBe('Trips/Goa/Day1/');
+  });
 });

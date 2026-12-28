@@ -141,6 +141,11 @@ func NormalizeRelativePrefix(raw string) (string, error) {
 	if strings.HasPrefix(p, "/") || strings.Contains(p, "\\") || strings.ContainsRune(p, 0) {
 		return "", fmt.Errorf("%w: invalid relative folder path", ErrInvalidKey)
 	}
+	for _, r := range p {
+		if unicode.IsControl(r) {
+			return "", fmt.Errorf("%w: control characters are not allowed in folder path", ErrInvalidKey)
+		}
+	}
 	trimmed := strings.TrimRight(p, "/")
 	for _, seg := range strings.Split(trimmed, "/") {
 		if seg == "" || seg == "." || seg == ".." {
@@ -245,7 +250,18 @@ func ValidateExtensionForMIME(filename, mimeType string) error {
 // GenerateObjectKey creates a collision-resistant object key scoped under prefix:
 // <prefix>YYYY/MM/<uuid>-<sanitized-filename>
 func GenerateObjectKey(prefix, rawFilename, mimeType string, now time.Time) (string, error) {
+	return GenerateObjectKeyInFolder(prefix, "", rawFilename, mimeType, now)
+}
+
+// GenerateObjectKeyInFolder creates a collision-resistant object key scoped under prefix.
+// When folder is non-empty, it is validated as a relative prefix and used instead of YYYY/MM/:
+// <prefix><folder>/<uuid>-<sanitized-filename>
+func GenerateObjectKeyInFolder(prefix, folder, rawFilename, mimeType string, now time.Time) (string, error) {
 	normPrefix, err := NormalizePrefix(prefix)
+	if err != nil {
+		return "", err
+	}
+	normFolder, err := NormalizeRelativePrefix(folder)
 	if err != nil {
 		return "", err
 	}
@@ -258,9 +274,14 @@ func GenerateObjectKey(prefix, rawFilename, mimeType string, now time.Time) (str
 			sanitized += ext
 		}
 	}
-	t := now.UTC()
 	id := uuid.NewString()
-	key := fmt.Sprintf("%s%04d/%02d/%s-%s", normPrefix, t.Year(), t.Month(), id, sanitized)
+	var key string
+	if normFolder != "" {
+		key = fmt.Sprintf("%s%s%s-%s", normPrefix, normFolder, id, sanitized)
+	} else {
+		t := now.UTC()
+		key = fmt.Sprintf("%s%04d/%02d/%s-%s", normPrefix, t.Year(), t.Month(), id, sanitized)
+	}
 	if err := ValidateKey(normPrefix, key); err != nil {
 		return "", err
 	}

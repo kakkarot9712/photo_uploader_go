@@ -260,3 +260,29 @@ func TestEmptyPrefixBucketRoot(t *testing.T) {
 		t.Fatalf("expected traversal key rejected with empty prefix")
 	}
 }
+
+func TestGenerateObjectKeyInFolder(t *testing.T) {
+	ts := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	key, err := GenerateObjectKeyInFolder("", "Trips/Goa", "IMG_001.JPG", "image/jpeg", ts)
+	if err != nil {
+		t.Fatalf("GenerateObjectKeyInFolder failed: %v", err)
+	}
+	if !strings.HasPrefix(key, "Trips/Goa/") || !strings.HasSuffix(key, "-IMG_001.jpg") {
+		t.Fatalf("unexpected folder key: %q", key)
+	}
+
+	prefixedKey, err := GenerateObjectKeyInFolder("galleries/personal/", "Trips/Goa/", "beach.png", "image/png", ts)
+	if err != nil {
+		t.Fatalf("GenerateObjectKeyInFolder with base prefix failed: %v", err)
+	}
+	if !strings.HasPrefix(prefixedKey, "galleries/personal/Trips/Goa/") || !strings.HasSuffix(prefixedKey, "-beach.png") {
+		t.Fatalf("unexpected prefixed folder key: %q", prefixedKey)
+	}
+
+	for _, bad := range []string{"../escape", "Trips/../Other", "/abs", `Trips\Goa`, "Trips//Goa", "Trips/.\x00a", "Trips\nGoa"} {
+		if _, err := GenerateObjectKeyInFolder("", bad, "a.jpg", "image/jpeg", ts); err == nil {
+			t.Fatalf("expected invalid folder %q to be rejected", bad)
+		}
+	}
+}
