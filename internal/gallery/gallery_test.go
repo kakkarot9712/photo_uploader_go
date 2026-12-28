@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -125,11 +126,22 @@ func TestImmichClient(t *testing.T) {
 }
 
 type fakeRclone struct {
+	mu           sync.Mutex
 	availableErr error
 	forgetCalls  atomic.Int32
 }
 
-func (f *fakeRclone) CheckAvailable(context.Context) error { return f.availableErr }
+func (f *fakeRclone) setAvailableErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.availableErr = err
+}
+
+func (f *fakeRclone) CheckAvailable(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.availableErr
+}
 func (f *fakeRclone) Forget(context.Context, []string) error {
 	f.forgetCalls.Add(1)
 	return nil
@@ -182,13 +194,13 @@ func TestWorkerDebounceCoalesceAndRetry(t *testing.T) {
 	})
 
 	// Retry on transient error.
-	rc.availableErr = errors.New("mount temporarily offline")
+	rc.setAvailableErr(errors.New("mount temporarily offline"))
 	_ = w.TriggerNow(ctx, "manual")
 	waitFor(t, 2*time.Second, func() bool {
 		return w.Status().ConsecutiveFailures >= 1
 	})
 
-	rc.availableErr = nil
+	rc.setAvailableErr(nil)
 	waitFor(t, 2*time.Second, func() bool {
 		return im.scanCalls.Load() >= 2 && !w.Status().Pending && w.Status().ConsecutiveFailures == 0
 	})
