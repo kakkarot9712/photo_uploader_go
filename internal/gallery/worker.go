@@ -363,29 +363,46 @@ func (w *Worker) executeSync(ctx context.Context, reason string, paths []string)
 	}
 
 	// Best-effort mount visibility confirmation (only active when RCLONE_MOUNT_PATH is set).
-	if len(paths) > 0 {
+	// Do not permanently block Immich scans if an individual tracked path is missing/stale
+	// (e.g. deleted in R2 or overwritten PendingReason from a subsequent manual/upload trigger).
+	if len(paths) > 0 && reason != "manual" {
 		stageStart = w.now()
 		expectExists := reason != "delete"
 		sampleLimit := len(paths)
 		if sampleLimit > 20 {
 			sampleLimit = 20
 		}
+		var confirmed, mismatched int
 		for _, p := range paths[:sampleLimit] {
 			if err := w.rclone.ConfirmPathState(ctx, p, expectExists); err != nil {
-				w.logger.Warn("gallery sync stage failed",
+				if ctx.Err() != nil {
+					w.logger.Warn("gallery sync stage aborted",
+						slog.String("stage", "mount_confirm"),
+						slog.String("reason", reason),
+						slog.Bool("expect_exists", expectExists),
+						slog.Duration("duration", w.now().Sub(stageStart)),
+						slog.String("error", err.Error()),
+					)
+					return err
+				}
+				mismatched++
+				w.logger.Warn("gallery sync stage warning: mount path state mismatch; proceeding with scan",
 					slog.String("stage", "mount_confirm"),
 					slog.String("reason", reason),
+					slog.String("object_key", p),
 					slog.Bool("expect_exists", expectExists),
-					slog.Duration("duration", w.now().Sub(stageStart)),
 					slog.String("error", err.Error()),
 				)
-				return err
+				continue
 			}
+			confirmed++
 		}
-		w.logger.Info("gallery sync stage passed",
+		w.logger.Info("gallery sync stage completed",
 			slog.String("stage", "mount_confirm"),
 			slog.String("reason", reason),
 			slog.Int("checked_paths", sampleLimit),
+			slog.Int("confirmed_paths", confirmed),
+			slog.Int("mismatched_paths", mismatched),
 			slog.Bool("expect_exists", expectExists),
 			slog.Duration("duration", w.now().Sub(stageStart)),
 		)

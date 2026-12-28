@@ -426,6 +426,7 @@ func TestImmichClient(t *testing.T) {
 type fakeRclone struct {
 	mu           sync.Mutex
 	availableErr error
+	confirmErr   error
 	forgetCalls  atomic.Int32
 }
 
@@ -444,8 +445,12 @@ func (f *fakeRclone) Forget(context.Context, []string) error {
 	f.forgetCalls.Add(1)
 	return nil
 }
-func (f *fakeRclone) Refresh(context.Context, []string) error              { return nil }
-func (f *fakeRclone) ConfirmPathState(context.Context, string, bool) error { return nil }
+func (f *fakeRclone) Refresh(context.Context, []string) error { return nil }
+func (f *fakeRclone) ConfirmPathState(context.Context, string, bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.confirmErr
+}
 
 type fakeImmich struct {
 	scanErr   error
@@ -502,6 +507,59 @@ func TestWorkerDebounceCoalesceAndRetry(t *testing.T) {
 	waitFor(t, 2*time.Second, func() bool {
 		return im.scanCalls.Load() >= 2 && !w.Status().Pending && w.Status().ConsecutiveFailures == 0
 	})
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	w.Stop(stopCtx)
+}
+
+func TestWorkerDoesNotDeadlockOnStaleMissingPath(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Simulate a deleted/missing object stuck in affected_paths after 11 failed attempts.
+	past := time.Now().UTC().Add(-10 * time.Second)
+	if err := st.SaveGallerySyncState(ctx, store.GallerySyncState{
+		Pending:             true,
+		PendingReason:       "upload",
+		AffectedPaths:       []string{"HebahP/deleted-photo.jpg"},
+		LastScanRequestedAt: &past,
+		LastError:           "expected object to be visible in mount: no such file or directory",
+		ConsecutiveFailures: 11,
+		NextAttemptAt:       &past,
+		UpdatedAt:           past,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rc := &fakeRclone{confirmErr: os.ErrNotExist}
+	im := &fakeImmich{}
+
+	w := NewWorker(st, rc, im, logger, 50*time.Millisecond)
+	w.SetRetryBounds(40*time.Millisecond, 100*time.Millisecond)
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 2*time.Second, func() bool {
+		s := w.Status()
+		return im.scanCalls.Load() == 1 && !s.Pending && s.ConsecutiveFailures == 0 && s.LastError == ""
+	})
+
+	persisted, err := st.GetGallerySyncState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.AffectedPaths) != 0 {
+		t.Fatalf("expected affected_paths cleared after recovery, got %v", persisted.AffectedPaths)
+	}
 
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer stopCancel()
