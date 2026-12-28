@@ -41,6 +41,7 @@ type Config struct {
 	R2Prefix          string
 
 	ImmichURL       string
+	ImmichPublicURL string
 	ImmichAPIKey    string
 	ImmichLibraryID string
 
@@ -49,11 +50,13 @@ type Config struct {
 	RcloneRCPassword string
 	RcloneMountPath  string
 
-	AdminUsername     string
-	AdminPasswordHash string
-	SessionSecret     string
-	SessionTTL        time.Duration
-	CookieSecure      bool
+	AdminUsername      string
+	AdminPasswordHash  string
+	SessionSecret      string
+	SessionTTL         time.Duration
+	CookieSecure       bool
+	CookieSameSite     string
+	CORSAllowedOrigins []string
 
 	PresignedURLTTL  time.Duration
 	MaxUploadSizeMB  int64
@@ -99,6 +102,7 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("r2_region", c.R2Region),
 		slog.String("r2_prefix", c.R2Prefix),
 		slog.String("immich_url", c.ImmichURL),
+		slog.String("immich_public_url", c.ImmichPublicURL),
 		slog.String("immich_library_id", c.ImmichLibraryID),
 		slog.String("rclone_rc_url", c.RcloneRCURL),
 		slog.Bool("rclone_auth_configured", c.RcloneRCUsername != ""),
@@ -106,6 +110,8 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("admin_username", c.AdminUsername),
 		slog.Duration("session_ttl", c.SessionTTL),
 		slog.Bool("cookie_secure", c.CookieSecure),
+		slog.String("cookie_same_site", c.CookieSameSite),
+		slog.Int("cors_origin_count", len(c.CORSAllowedOrigins)),
 		slog.Duration("presigned_url_ttl", c.PresignedURLTTL),
 		slog.Int64("max_upload_size_mb", c.MaxUploadSizeMB),
 		slog.Int("max_batch_size", c.MaxBatchSize),
@@ -255,6 +261,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		R2Prefix:          get("R2_PREFIX", "galleries/personal/"),
 
 		ImmichURL:       strings.TrimRight(get("IMMICH_URL", "http://127.0.0.1:2283"), "/"),
+		ImmichPublicURL: strings.TrimRight(get("IMMICH_PUBLIC_URL", ""), "/"),
 		ImmichAPIKey:    require("IMMICH_API_KEY"),
 		ImmichLibraryID: require("IMMICH_LIBRARY_ID"),
 
@@ -268,6 +275,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		SessionSecret:     require("SESSION_SECRET"),
 		SessionTTL:        parseDuration("SESSION_TTL", 24*time.Hour),
 		CookieSecure:      parseBool("COOKIE_SECURE", true),
+		CookieSameSite:    strings.ToLower(get("COOKIE_SAME_SITE", "lax")),
 
 		PresignedURLTTL:      parseDuration("PRESIGNED_URL_TTL", 10*time.Minute),
 		MaxUploadSizeMB:      parseInt64("MAX_UPLOAD_SIZE_MB", 100),
@@ -306,8 +314,43 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 	if err := validateHTTPURL("IMMICH_URL", cfg.ImmichURL); err != nil {
 		errs = append(errs, err.Error())
 	}
+	if cfg.ImmichPublicURL != "" {
+		if err := validateHTTPURL("IMMICH_PUBLIC_URL", cfg.ImmichPublicURL); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
 	if err := validateHTTPURL("RCLONE_RC_URL", cfg.RcloneRCURL); err != nil {
 		errs = append(errs, err.Error())
+	}
+
+	switch cfg.CookieSameSite {
+	case "lax", "strict":
+	case "none":
+		if !cfg.CookieSecure {
+			errs = append(errs, "COOKIE_SAME_SITE=none requires COOKIE_SECURE=true")
+		}
+	default:
+		errs = append(errs, fmt.Sprintf("COOKIE_SAME_SITE must be one of lax, strict, none (got %q)", cfg.CookieSameSite))
+	}
+
+	if rawOrigins := get("CORS_ALLOWED_ORIGINS", ""); rawOrigins != "" {
+		var origins []string
+		for _, part := range strings.Split(rawOrigins, ",") {
+			o := strings.TrimRight(strings.TrimSpace(part), "/")
+			if o == "" {
+				continue
+			}
+			if o == "*" {
+				errs = append(errs, "CORS_ALLOWED_ORIGINS must not contain wildcard '*' when credentials are enabled")
+				continue
+			}
+			if err := validateOrigin("CORS_ALLOWED_ORIGINS", o); err != nil {
+				errs = append(errs, err.Error())
+				continue
+			}
+			origins = append(origins, o)
+		}
+		cfg.CORSAllowedOrigins = origins
 	}
 
 	if (cfg.RcloneRCUsername == "") != (cfg.RcloneRCPassword == "") {
@@ -407,6 +450,22 @@ func validateHTTPURL(name, raw string) error {
 	}
 	if u.Host == "" {
 		return fmt.Errorf("%s must include a host", name)
+	}
+	return nil
+}
+
+func validateOrigin(name, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s contains invalid origin %q: %w", name, raw, err)
+	}
+	switch u.Scheme {
+	case "http", "https", "capacitor", "ionic":
+	default:
+		return fmt.Errorf("%s origin %q must use http, https, capacitor, or ionic scheme", name, raw)
+	}
+	if u.Host == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%s origin %q must contain only scheme and host[:port]", name, raw)
 	}
 	return nil
 }

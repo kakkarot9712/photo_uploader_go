@@ -116,12 +116,19 @@ type CompleteBatchResponse struct {
 
 // UsageReport is returned by GET /api/v1/storage/usage.
 type UsageReport struct {
-	TotalBytes     int64     `json:"totalBytes"`
-	ObjectCount    int64     `json:"objectCount"`
-	QuotaBytes     int64     `json:"quotaBytes"`
-	RemainingBytes int64     `json:"remainingBytes"`
-	ReservedBytes  int64     `json:"reservedBytes"`
-	CachedAt       time.Time `json:"cachedAt"`
+	TotalBytes         int64     `json:"totalBytes"`
+	ObjectCount        int64     `json:"objectCount"`
+	QuotaBytes         int64     `json:"quotaBytes"`
+	RemainingBytes     int64     `json:"remainingBytes"`
+	ReservedBytes      int64     `json:"reservedBytes"`
+	PendingUploadCount int64     `json:"pendingUploadCount"`
+	CachedAt           time.Time `json:"cachedAt"`
+}
+
+// RefreshBatchResponse is returned by POST /api/v1/uploads/batches/{batchId}/refresh.
+type RefreshBatchResponse struct {
+	BatchID string          `json:"batchId"`
+	Files   []PresignedFile `json:"files"`
 }
 
 // Service coordinates upload batches, verification, and storage usage caching.
@@ -170,6 +177,15 @@ func NewService(
 // SetClock overrides the time source (used in tests).
 func (s *Service) SetClock(fn func() time.Time) {
 	s.now = fn
+}
+
+// Policy returns a copy of the upload policy configuration.
+func (s *Service) Policy() Config {
+	mimes := make([]string, len(s.cfg.AllowedMIMETypes))
+	copy(mimes, s.cfg.AllowedMIMETypes)
+	cp := s.cfg
+	cp.AllowedMIMETypes = mimes
+	return cp
 }
 
 // CreateBatch validates upload requests, reserves storage quota, generates unique keys
@@ -586,6 +602,101 @@ func (s *Service) ReconcileExpired(ctx context.Context) (int, error) {
 	return reconciled, nil
 }
 
+// RefreshBatch issues fresh presigned PUT URLs for pending or expired items in an existing batch.
+// Completed, failed, and deleted items are skipped.
+func (s *Service) RefreshBatch(ctx context.Context, batchID string, uploadIDs []string) (*RefreshBatchResponse, error) {
+	batch, err := s.store.GetUploadBatch(ctx, batchID)
+	if err != nil {
+		return nil, err
+	}
+	if batch.Status == store.BatchStatusDeleted {
+		return nil, &ValidationError{Message: "upload batch has been deleted"}
+	}
+
+	filter := make(map[string]struct{}, len(uploadIDs))
+	for _, id := range uploadIDs {
+		filter[id] = struct{}{}
+	}
+
+	s.quotaMu.Lock()
+	defer s.quotaMu.Unlock()
+
+	now := s.now()
+	var targets []store.UploadItem
+	var additionalBytes int64
+	for _, item := range batch.Items {
+		if len(filter) > 0 {
+			if _, wanted := filter[item.ID]; !wanted {
+				continue
+			}
+		}
+		if item.Status != store.ItemStatusPending && item.Status != store.ItemStatusExpired {
+			continue
+		}
+		targets = append(targets, item)
+		if item.Status == store.ItemStatusExpired || !item.ExpiresAt.After(now) {
+			additionalBytes += item.DeclaredSize
+		}
+	}
+
+	if len(targets) == 0 {
+		return nil, &ValidationError{Message: "no pending or expired items eligible for refresh"}
+	}
+
+	if additionalBytes > 0 {
+		usage, _, err := s.getOrRefreshUsage(ctx, now)
+		if err != nil {
+			return nil, fmt.Errorf("check storage usage: %w", err)
+		}
+		reserved, err := s.store.ReservedBytes(ctx, now)
+		if err != nil {
+			return nil, fmt.Errorf("check reserved bytes: %w", err)
+		}
+		if usage.TotalBytes+reserved+additionalBytes > s.cfg.MaxStorageBytes {
+			remaining := s.cfg.MaxStorageBytes - usage.TotalBytes - reserved
+			if remaining < 0 {
+				remaining = 0
+			}
+			return nil, &QuotaExceededError{
+				Message: fmt.Sprintf("insufficient storage quota: need %d bytes, %d bytes remaining", additionalBytes, remaining),
+			}
+		}
+	}
+
+	files := make([]PresignedFile, 0, len(targets))
+	for _, item := range targets {
+		signed, err := s.objectStore.PresignPut(ctx, item.ObjectKey, item.ContentType, s.cfg.PresignedURLTTL)
+		if err != nil {
+			return nil, fmt.Errorf("presign upload refresh: %w", err)
+		}
+		if err := s.store.UpdateUploadItemRefresh(ctx, item.ID, signed.ExpiresAt, now); err != nil {
+			return nil, fmt.Errorf("update refreshed upload item %s: %w", item.ID, err)
+		}
+		files = append(files, PresignedFile{
+			UploadID:  item.ID,
+			ObjectKey: item.ObjectKey,
+			UploadURL: signed.URL,
+			Method:    signed.Method,
+			Headers:   signed.Headers,
+			ExpiresAt: signed.ExpiresAt,
+		})
+	}
+
+	if batch.Status == store.BatchStatusFailed || batch.Status == store.BatchStatusCompleted {
+		_ = s.store.UpdateUploadBatchStatus(ctx, batch.ID, store.BatchStatusPending, now, nil)
+	}
+
+	s.logger.Info("refreshed presigned upload URLs",
+		slog.String("batch_id", batchID),
+		slog.Int("file_count", len(files)),
+	)
+
+	return &RefreshBatchResponse{
+		BatchID: batchID,
+		Files:   files,
+	}, nil
+}
+
 // GetUsage returns cached storage statistics, pending reservations, and quota headroom.
 func (s *Service) GetUsage(ctx context.Context, forceRefresh bool) (*UsageReport, error) {
 	now := s.now()
@@ -600,17 +711,22 @@ func (s *Service) GetUsage(ctx context.Context, forceRefresh bool) (*UsageReport
 	if err != nil {
 		return nil, err
 	}
+	pendingCount, err := s.store.CountPendingItems(ctx, now)
+	if err != nil {
+		return nil, err
+	}
 	remaining := s.cfg.MaxStorageBytes - stats.TotalBytes - reserved
 	if remaining < 0 {
 		remaining = 0
 	}
 	return &UsageReport{
-		TotalBytes:     stats.TotalBytes,
-		ObjectCount:    stats.ObjectCount,
-		QuotaBytes:     s.cfg.MaxStorageBytes,
-		RemainingBytes: remaining,
-		ReservedBytes:  reserved,
-		CachedAt:       cachedAt,
+		TotalBytes:         stats.TotalBytes,
+		ObjectCount:        stats.ObjectCount,
+		QuotaBytes:         s.cfg.MaxStorageBytes,
+		RemainingBytes:     remaining,
+		ReservedBytes:      reserved,
+		PendingUploadCount: pendingCount,
+		CachedAt:           cachedAt,
 	}, nil
 }
 

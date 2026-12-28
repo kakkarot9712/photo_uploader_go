@@ -166,3 +166,27 @@ func TestR2StorePresignAndPrefixEnforcement(t *testing.T) {
 		t.Fatalf("expected delete prefix violation error")
 	}
 }
+
+func TestNormalizeRelativePrefix(t *testing.T) {
+	valid := map[string]string{
+		"":            "",
+		"/":           "",
+		"2026":        "2026/",
+		"2026/12/":    "2026/12/",
+		"manual/trip": "manual/trip/",
+	}
+	for in, want := range valid {
+		got, err := NormalizeRelativePrefix(in)
+		if err != nil {
+			t.Fatalf("NormalizeRelativePrefix(%q) unexpected error: %v", in, err)
+		}
+		if got != want {
+			t.Fatalf("NormalizeRelativePrefix(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, bad := range []string{"/abs", "../up", "a/../b", "a/./b", `a\b`, "a//b"} {
+		if _, err := NormalizeRelativePrefix(bad); err == nil {
+			t.Fatalf("NormalizeRelativePrefix(%q) expected error, got nil", bad)
+		}
+	}
+}

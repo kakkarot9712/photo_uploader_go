@@ -158,13 +158,15 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	})
 
 	h := server.NewHandler(server.Dependencies{
-		Logger:  logger,
-		AuthSvc: authSvc,
-		Auth:    handler.NewAuthHandler(authSvc, auth.NewLoginRateLimiter(5, time.Minute), false, false, logger),
-		Uploads: handler.NewUploadHandler(uploadSvc, logger),
-		Photos:  handler.NewPhotoHandler(objStore, uploadSvc, worker, 10*time.Minute, logger),
-		Storage: handler.NewStorageHandler(uploadSvc, logger),
-		Gallery: handler.NewGalleryHandler(worker, logger),
+		Logger:             logger,
+		AuthSvc:            authSvc,
+		CORSAllowedOrigins: []string{"https://app.example.ts.net", "capacitor://localhost"},
+		Auth:               handler.NewAuthHandler(authSvc, auth.NewLoginRateLimiter(5, time.Minute), false, false, logger),
+		Uploads:            handler.NewUploadHandler(uploadSvc, logger),
+		Photos:             handler.NewPhotoHandler(objStore, uploadSvc, worker, 10*time.Minute, logger),
+		Storage:            handler.NewStorageHandler(uploadSvc, logger),
+		Gallery:            handler.NewGalleryHandler(worker, logger),
+		Meta:               handler.NewMetaHandler("1.2.3-test", "https://immich.example.ts.net", uploadSvc),
 		Health: handler.NewHealthHandler(
 			func(c context.Context) error { _, err := st.GetGallerySyncState(c); return err },
 			objStore.CheckConnectivity,
@@ -211,12 +213,16 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 		t.Fatalf("login failed: status=%d err=%v", resp.StatusCode, err)
 	}
 	var loginResp struct {
-		CSRFToken string `json:"csrfToken"`
+		CSRFToken    string `json:"csrfToken"`
+		SessionToken string `json:"sessionToken"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&loginResp); err != nil {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
+	if loginResp.SessionToken != "" {
+		t.Fatalf("browser login must not expose sessionToken in JSON body")
+	}
 	cookies := resp.Cookies()
 	if len(cookies) == 0 || loginResp.CSRFToken == "" {
 		t.Fatalf("expected session cookie and CSRF token")
@@ -280,6 +286,174 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("gallery scan failed: %d err=%v", resp.StatusCode, err)
+	}
+	_ = resp.Body.Close()
+
+	// Meta endpoint returns non-secret policy limits and version.
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/meta", nil)
+	req.AddCookie(cookies[0])
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("meta failed: %d err=%v", resp.StatusCode, err)
+	}
+	var metaResp struct {
+		Version         string `json:"version"`
+		ImmichPublicURL string `json:"immichPublicUrl"`
+		MaxBatchSize    int    `json:"maxBatchSize"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&metaResp); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if metaResp.Version != "1.2.3-test" || metaResp.ImmichPublicURL != "https://immich.example.ts.net" || metaResp.MaxBatchSize != 10 {
+		t.Fatalf("unexpected meta response: %+v", metaResp)
+	}
+
+	// Storage usage includes pendingUploadCount.
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/storage/usage", nil)
+	req.AddCookie(cookies[0])
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("storage usage failed: %d err=%v", resp.StatusCode, err)
+	}
+	var usageResp struct {
+		PendingUploadCount int64 `json:"pendingUploadCount"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&usageResp); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if usageResp.PendingUploadCount != 1 {
+		t.Fatalf("expected 1 pending upload, got %d", usageResp.PendingUploadCount)
+	}
+
+	// Photo search query filters results.
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/photos?q=exist", nil)
+	req.AddCookie(cookies[0])
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("search photos failed: %d err=%v", resp.StatusCode, err)
+	}
+	var searchResp struct {
+		Photos []struct {
+			Filename string `json:"filename"`
+		} `json:"photos"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&searchResp); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if len(searchResp.Photos) != 1 || searchResp.Photos[0].Filename != "existing.jpg" {
+		t.Fatalf("unexpected search results: %+v", searchResp.Photos)
+	}
+
+	// Create + refresh batch endpoint.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/uploads/batches", bytes.NewBufferString(`{"files":[{"filename":"retry.jpg","contentType":"image/jpeg","size":16}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
+	req.AddCookie(cookies[0])
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create batch for refresh failed: %d err=%v", resp.StatusCode, err)
+	}
+	var created struct {
+		BatchID string `json:"batchId"`
+		Files   []struct {
+			UploadID string `json:"uploadId"`
+		} `json:"files"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/uploads/batches/"+created.BatchID+"/refresh", bytes.NewBufferString(`{"uploadIds":["`+created.Files[0].UploadID+`"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
+	req.AddCookie(cookies[0])
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("refresh batch failed: %d err=%v", resp.StatusCode, err)
+	}
+	_ = resp.Body.Close()
+
+	// CORS preflight allows configured origin and rejects unknown origin.
+	req, _ = http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/photos", nil)
+	req.Header.Set("Origin", "https://app.example.ts.net")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusNoContent || resp.Header.Get("Access-Control-Allow-Origin") != "https://app.example.ts.net" {
+		t.Fatalf("expected allowed CORS preflight, got status=%d header=%q err=%v", resp.StatusCode, resp.Header.Get("Access-Control-Allow-Origin"), err)
+	}
+	_ = resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/photos", nil)
+	req.Header.Set("Origin", "https://evil.example.com")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected rejected CORS preflight, got status=%d err=%v", resp.StatusCode, err)
+	}
+	_ = resp.Body.Close()
+
+	// Native bearer login opt-in returns sessionToken and still requires CSRF for mutations.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/login", strings.NewReader(loginBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Auth-Mode", "bearer")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("bearer login failed: %d err=%v", resp.StatusCode, err)
+	}
+	var bearerResp struct {
+		SessionToken string `json:"sessionToken"`
+		CSRFToken    string `json:"csrfToken"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&bearerResp); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if bearerResp.SessionToken == "" || bearerResp.CSRFToken == "" {
+		t.Fatalf("expected sessionToken and csrfToken for native bearer login")
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/meta", nil)
+	req.Header.Set("Authorization", "Bearer "+bearerResp.SessionToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("bearer authenticated GET failed: %d err=%v", resp.StatusCode, err)
+	}
+	_ = resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/gallery/scan", nil)
+	req.Header.Set("Authorization", "Bearer "+bearerResp.SessionToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected CSRF rejection even on bearer auth, got %d err=%v", resp.StatusCode, err)
+	}
+	_ = resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/gallery/scan", nil)
+	req.Header.Set("Authorization", "Bearer "+bearerResp.SessionToken)
+	req.Header.Set(middleware.CSRFHeaderName, bearerResp.CSRFToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected bearer + CSRF mutation to succeed, got %d err=%v", resp.StatusCode, err)
+	}
+	_ = resp.Body.Close()
+
+	// SPA fallback serves index.html; unknown /api/ returns JSON 404; missing asset with ext returns 404.
+	resp, err = http.Get(ts.URL + "/upload")
+	if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("SPA fallback failed: status=%d ct=%q err=%v", resp.StatusCode, resp.Header.Get("Content-Type"), err)
+	}
+	_ = resp.Body.Close()
+
+	resp, err = http.Get(ts.URL + "/api/v1/does-not-exist")
+	if err != nil || resp.StatusCode != http.StatusNotFound || !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("expected JSON 404 for unknown API route, got status=%d ct=%q err=%v", resp.StatusCode, resp.Header.Get("Content-Type"), err)
+	}
+	_ = resp.Body.Close()
+
+	resp, err = http.Get(ts.URL + "/missing.js")
+	if err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing asset, got %d err=%v", resp.StatusCode, err)
 	}
 	_ = resp.Body.Close()
 }

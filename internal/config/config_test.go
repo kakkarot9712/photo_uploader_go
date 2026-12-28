@@ -79,6 +79,14 @@ func TestLoadFromLookupErrors(t *testing.T) {
 		{"presign too long", func(m map[string]string) { m["PRESIGNED_URL_TTL"] = "2h" }, "PRESIGNED_URL_TTL"},
 		{"invalid account id", func(m map[string]string) { m["R2_ACCOUNT_ID"] = "bad/id" }, "R2_ACCOUNT_ID"},
 		{"invalid log level", func(m map[string]string) { m["LOG_LEVEL"] = "verbose" }, "LOG_LEVEL"},
+		{"wildcard cors", func(m map[string]string) { m["CORS_ALLOWED_ORIGINS"] = "*" }, "CORS_ALLOWED_ORIGINS"},
+		{"invalid cors origin", func(m map[string]string) { m["CORS_ALLOWED_ORIGINS"] = "https://example.com/path" }, "CORS_ALLOWED_ORIGINS"},
+		{"samesite none without secure", func(m map[string]string) {
+			m["COOKIE_SAME_SITE"] = "none"
+			m["COOKIE_SECURE"] = "false"
+		}, "COOKIE_SAME_SITE"},
+		{"invalid samesite", func(m map[string]string) { m["COOKIE_SAME_SITE"] = "bogus" }, "COOKIE_SAME_SITE"},
+		{"invalid immich public url", func(m map[string]string) { m["IMMICH_PUBLIC_URL"] = "ftp://immich.local" }, "IMMICH_PUBLIC_URL"},
 	}
 
 	for _, tc := range cases {

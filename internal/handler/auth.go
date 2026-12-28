@@ -10,15 +10,17 @@ import (
 	"time"
 
 	"photo-vault/internal/auth"
+	"photo-vault/internal/middleware"
 )
 
 // AuthHandler handles login, logout, and session inspection endpoints.
 type AuthHandler struct {
-	authSvc      *auth.Service
-	limiter      *auth.LoginRateLimiter
-	cookieSecure bool
-	trustProxy   bool
-	logger       *slog.Logger
+	authSvc        *auth.Service
+	limiter        *auth.LoginRateLimiter
+	cookieSecure   bool
+	cookieSameSite http.SameSite
+	trustProxy     bool
+	logger         *slog.Logger
 }
 
 // NewAuthHandler constructs a new AuthHandler.
@@ -30,11 +32,24 @@ func NewAuthHandler(
 	logger *slog.Logger,
 ) *AuthHandler {
 	return &AuthHandler{
-		authSvc:      authSvc,
-		limiter:      limiter,
-		cookieSecure: cookieSecure,
-		trustProxy:   trustProxy,
-		logger:       logger,
+		authSvc:        authSvc,
+		limiter:        limiter,
+		cookieSecure:   cookieSecure,
+		cookieSameSite: http.SameSiteLaxMode,
+		trustProxy:     trustProxy,
+		logger:         logger,
+	}
+}
+
+// SetCookieSameSite configures the SameSite attribute for the session cookie.
+func (h *AuthHandler) SetCookieSameSite(mode string) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "strict":
+		h.cookieSameSite = http.SameSiteStrictMode
+	case "none":
+		h.cookieSameSite = http.SameSiteNoneMode
+	default:
+		h.cookieSameSite = http.SameSiteLaxMode
 	}
 }
 
@@ -48,6 +63,7 @@ type sessionResponse struct {
 	Username      string    `json:"username"`
 	CSRFToken     string    `json:"csrfToken"`
 	ExpiresAt     time.Time `json:"expiresAt"`
+	SessionToken  string    `json:"sessionToken,omitempty"`
 }
 
 // Login handles POST /api/v1/auth/login.
@@ -95,21 +111,26 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(h.authSvc.SessionTTL().Seconds()),
 		HttpOnly: true,
 		Secure:   h.cookieSecure,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: h.cookieSameSite,
 	})
 
-	writeJSON(w, http.StatusOK, sessionResponse{
+	resp := sessionResponse{
 		Authenticated: true,
 		Username:      sess.Username,
 		CSRFToken:     sess.CSRFToken,
 		ExpiresAt:     sess.ExpiresAt,
-	})
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Auth-Mode")), "bearer") {
+		resp.SessionToken = rawToken
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // Logout handles POST /api/v1/auth/logout.
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
-	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil && cookie.Value != "" {
-		if delErr := h.authSvc.Logout(r.Context(), cookie.Value); delErr != nil {
+	if token := middleware.ExtractSessionToken(r); token != "" {
+		if delErr := h.authSvc.Logout(r.Context(), token); delErr != nil {
 			h.logger.Error("logout error", slog.String("error", delErr.Error()))
 			writeError(w, http.StatusInternalServerError, "internal_error", "unable to logout")
 			return
@@ -123,19 +144,19 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Unix(0, 0).UTC(),
 		HttpOnly: true,
 		Secure:   h.cookieSecure,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: h.cookieSameSite,
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // Session handles GET /api/v1/auth/session.
 func (h *AuthHandler) Session(w http.ResponseWriter, r *http.Request) {
-	cookie, err := r.Cookie(auth.SessionCookieName)
-	if err != nil || cookie.Value == "" {
+	token := middleware.ExtractSessionToken(r)
+	if token == "" {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "not authenticated")
 		return
 	}
-	sess, err := h.authSvc.ValidateSession(r.Context(), cookie.Value)
+	sess, err := h.authSvc.ValidateSession(r.Context(), token)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session")
 		return
@@ -149,7 +170,11 @@ func (h *AuthHandler) Session(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) clientIP(r *http.Request) string {
-	if h.trustProxy {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if h.trustProxy && isTrustedProxyIP(host) {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			if ip := strings.TrimSpace(strings.Split(xff, ",")[0]); ip != "" {
 				return ip
@@ -159,9 +184,13 @@ func (h *AuthHandler) clientIP(r *http.Request) string {
 			return xri
 		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
 	return host
+}
+
+func isTrustedProxyIP(host string) bool {
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
 }

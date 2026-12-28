@@ -28,6 +28,9 @@ import (
 	"photo-vault/internal/upload"
 )
 
+// AppVersion can be overridden at build time with -ldflags "-X main.AppVersion=1.0.0".
+var AppVersion = "1.0.0"
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "hash-password" {
 		if err := runHashPassword(); err != nil {
@@ -178,14 +181,19 @@ func runServer() error {
 		}
 	}()
 
+	authHandler := handler.NewAuthHandler(authSvc, loginLimiter, cfg.CookieSecure, cfg.TrustProxyHeaders, logger)
+	authHandler.SetCookieSameSite(cfg.CookieSameSite)
+
 	httpHandler := server.NewHandler(server.Dependencies{
-		Logger:  logger,
-		AuthSvc: authSvc,
-		Auth:    handler.NewAuthHandler(authSvc, loginLimiter, cfg.CookieSecure, cfg.TrustProxyHeaders, logger),
-		Uploads: handler.NewUploadHandler(uploadSvc, logger),
-		Photos:  handler.NewPhotoHandler(r2Store, uploadSvc, syncWorker, cfg.PresignedURLTTL, logger),
-		Storage: handler.NewStorageHandler(uploadSvc, logger),
-		Gallery: handler.NewGalleryHandler(syncWorker, logger),
+		Logger:             logger,
+		AuthSvc:            authSvc,
+		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
+		Auth:               authHandler,
+		Uploads:            handler.NewUploadHandler(uploadSvc, logger),
+		Photos:             handler.NewPhotoHandler(r2Store, uploadSvc, syncWorker, cfg.PresignedURLTTL, logger),
+		Storage:            handler.NewStorageHandler(uploadSvc, logger),
+		Gallery:            handler.NewGalleryHandler(syncWorker, logger),
+		Meta:               handler.NewMetaHandler(AppVersion, cfg.ImmichPublicURL, uploadSvc),
 		Health: handler.NewHealthHandler(
 			func(c context.Context) error {
 				_, err := st.GetGallerySyncState(c)

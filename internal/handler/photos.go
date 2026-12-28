@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 	"strconv"
+	"strings"
 	"time"
 
 	"photo-vault/internal/storage"
@@ -50,11 +51,13 @@ type photoView struct {
 
 type listPhotosResponse struct {
 	Photos                []photoView `json:"photos"`
+	Folders               []string    `json:"folders,omitempty"`
+	Folder                string      `json:"folder,omitempty"`
 	NextContinuationToken string      `json:"nextContinuationToken,omitempty"`
 	HasMore               bool        `json:"hasMore"`
 }
 
-// List handles GET /api/v1/photos?limit=50&cursor=<token>.
+// List handles GET /api/v1/photos?limit=50&cursor=<token>&folder=<rel>&delimiter=true&q=<query>.
 func (h *PhotoHandler) List(w http.ResponseWriter, r *http.Request) {
 	limit := int32(50)
 	if raw := r.URL.Query().Get("limit"); raw != "" {
@@ -66,16 +69,126 @@ func (h *PhotoHandler) List(w http.ResponseWriter, r *http.Request) {
 		limit = int32(n)
 	}
 	cursor := r.URL.Query().Get("cursor")
+	rawFolder := r.URL.Query().Get("folder")
+	useDelimiter := r.URL.Query().Get("delimiter") == "true"
+	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 
-	page, err := h.objectStore.ListObjects(r.Context(), cursor, limit)
+	normFolder, err := storage.NormalizeRelativePrefix(rawFolder)
 	if err != nil {
-		h.logger.Error("list photos failed", slog.String("error", err.Error()))
-		writeError(w, http.StatusInternalServerError, "internal_error", "failed to list photos")
+		writeError(w, http.StatusBadRequest, "invalid_folder", "invalid folder path")
 		return
 	}
 
-	photos := make([]photoView, 0, len(page.Objects))
-	for _, obj := range page.Objects {
+	prefixLister, hasPrefixLister := h.objectStore.(storage.PrefixLister)
+	listOnce := func(tok string, maxKeys int32, delim bool) (*storage.ListPage, error) {
+		if hasPrefixLister && (normFolder != "" || delim) {
+			return prefixLister.ListPrefix(r.Context(), normFolder, tok, maxKeys, delim)
+		}
+		return h.objectStore.ListObjects(r.Context(), tok, maxKeys)
+	}
+
+	if query == "" {
+		page, err := listOnce(cursor, limit, useDelimiter)
+		if err != nil {
+			h.logger.Error("list photos failed", slog.String("error", err.Error()))
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to list photos")
+			return
+		}
+		photos := h.toPhotoViews(page.Objects, normFolder, hasPrefixLister)
+		writeJSON(w, http.StatusOK, listPhotosResponse{
+			Photos:                photos,
+			Folders:               page.CommonPrefixes,
+			Folder:                normFolder,
+			NextContinuationToken: page.NextContinuationToken,
+			HasMore:               page.IsTruncated,
+		})
+		return
+	}
+
+	const maxScannedObjects = 5000
+	var (
+		matched     []photoView
+		folders     []string
+		tok         = cursor
+		scanned     int
+		hasMore     bool
+		nextCursor  string
+		seenFolders = make(map[string]struct{})
+	)
+	for len(matched) < int(limit) && scanned < maxScannedObjects {
+		page, err := listOnce(tok, 200, false)
+		if err != nil {
+			h.logger.Error("search photos failed", slog.String("error", err.Error()))
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to search photos")
+			return
+		}
+		scanned += len(page.Objects)
+		for _, obj := range page.Objects {
+			rel := strings.TrimPrefix(obj.Key, h.objectStore.Prefix())
+			if normFolder != "" && !strings.HasPrefix(rel, normFolder) {
+				continue
+			}
+			fname := path.Base(obj.Key)
+			if strings.Contains(strings.ToLower(fname), query) || strings.Contains(strings.ToLower(rel), query) {
+				photoID, encErr := storage.EncodePhotoID(h.objectStore.Prefix(), obj.Key)
+				if encErr != nil {
+					continue
+				}
+				matched = append(matched, photoView{
+					PhotoID:      photoID,
+					ObjectKey:    obj.Key,
+					Filename:     fname,
+					Size:         obj.Size,
+					ETag:         obj.ETag,
+					ContentType:  obj.ContentType,
+					LastModified: obj.LastModified,
+				})
+				if len(matched) >= int(limit) {
+					break
+				}
+			}
+			if useDelimiter {
+				sub := strings.TrimPrefix(rel, normFolder)
+				if idx := strings.IndexByte(sub, '/'); idx > 0 {
+					f := normFolder + sub[:idx+1]
+					if _, ok := seenFolders[f]; !ok {
+						seenFolders[f] = struct{}{}
+						folders = append(folders, f)
+					}
+				}
+			}
+		}
+		if !page.IsTruncated || page.NextContinuationToken == "" {
+			hasMore = false
+			nextCursor = ""
+			break
+		}
+		tok = page.NextContinuationToken
+		hasMore = true
+		nextCursor = tok
+	}
+
+	if matched == nil {
+		matched = []photoView{}
+	}
+	writeJSON(w, http.StatusOK, listPhotosResponse{
+		Photos:                matched,
+		Folders:               folders,
+		Folder:                normFolder,
+		NextContinuationToken: nextCursor,
+		HasMore:               hasMore,
+	})
+}
+
+func (h *PhotoHandler) toPhotoViews(objs []storage.ObjectInfo, normFolder string, hasPrefixLister bool) []photoView {
+	photos := make([]photoView, 0, len(objs))
+	for _, obj := range objs {
+		if !hasPrefixLister && normFolder != "" {
+			rel := strings.TrimPrefix(obj.Key, h.objectStore.Prefix())
+			if !strings.HasPrefix(rel, normFolder) {
+				continue
+			}
+		}
 		photoID, err := storage.EncodePhotoID(h.objectStore.Prefix(), obj.Key)
 		if err != nil {
 			continue
@@ -90,12 +203,7 @@ func (h *PhotoHandler) List(w http.ResponseWriter, r *http.Request) {
 			LastModified: obj.LastModified,
 		})
 	}
-
-	writeJSON(w, http.StatusOK, listPhotosResponse{
-		Photos:                photos,
-		NextContinuationToken: page.NextContinuationToken,
-		HasMore:               page.IsTruncated,
-	})
+	return photos
 }
 
 // Get handles GET /api/v1/photos/{photoId}.

@@ -1,4 +1,6 @@
-# Photo Vault — Go Backend
+# Photo Vault — Go Backend & Cross-Platform PWA / Native App
+
+Lightweight, single-admin Go backend + React/TypeScript/Capacitor frontend for self-hosted direct-to-Cloudflare-R2 photo uploads, storage management, and Immich external library synchronization on a Raspberry Pi, privately accessible via **Tailscale Serve**.
 
 Lightweight, single-admin Go backend for self-hosted direct-to-Cloudflare-R2 photo uploads, storage management, and Immich external library synchronization on a Raspberry Pi.
 
@@ -39,9 +41,32 @@ Browser Upload Website
 │   ├── middleware/                # Recovery, logging, security headers, body limit, auth/CSRF
 │   ├── handler/                   # Versioned JSON REST handlers & cached health probes
 │   └── server/                    # http.ServeMux routing & embedded static assets
-├── web/                           # embed.FS placeholder for future vanilla HTML/CSS/JS UI
+├── frontend/                      # React 19 + TS (strict) + Vite + Tailwind + PWA + Capacitor
+│   ├── src/
+│   │   ├── api/                   # Centralized typed REST client & endpoints
+│   │   ├── components/            # Accessible reusable UI components & PWA prompt
+│   │   ├── features/uploads/      # Direct-to-R2 XHR upload engine & queue provider
+│   │   ├── hooks/                 # Auth, theme, settings, network, toast hooks
+│   │   ├── layouts/               # Responsive desktop sidebar + mobile bottom nav
+│   │   ├── pages/                 # Login, Dashboard, Upload, Photos, Settings
+│   │   ├── platform/              # Capacitor adapters (secure storage, network, back button, links)
+│   │   ├── test/                  # Vitest + Testing Library suite
+│   │   ├── types/                 # Exact TS types mirroring Go backend contracts
+│   │   └── utils/                 # Formatting & upload validation helpers
+│   ├── public/                    # PWA icons & favicon
+│   ├── android/                   # Generated Capacitor Android project
+│   ├── ios/                       # Generated Capacitor iOS project (SwiftPM)
+│   ├── capacitor.config.ts
+│   ├── vite.config.ts
+│   └── .env.example
+├── web/                           # embed.FS (placeholder or embedded frontend/dist via -tags embed_frontend)
 ├── deployments/
-│   └── photo-vault.service        # Hardened systemd unit (Raspberry Pi resource limits)
+│   ├── photo-vault.service        # Hardened systemd unit (Raspberry Pi resource limits)
+│   ├── cloudflare-pages/          # _headers and _redirects for Mode 2 static hosting
+│   ├── netlify.toml               # Netlify config for Mode 2 static hosting
+│   └── vercel.json                # Vercel config for Mode 2 static hosting
+├── docs/
+│   └── DEPLOYMENT_TAILSCALE.md    # Tailscale Serve, Mode 1/2/3, R2 CORS & mobile guide
 ├── .agents/skills/photo-vault-dev/SKILL.md
 ├── AGENTS.md
 ├── .env.example
@@ -166,6 +191,29 @@ sudo systemctl enable --now photo-vault
 docker buildx build --platform linux/arm64 -t photo-vault:latest .
 ```
 
+### Cross-Platform Frontend & Combined Build (`pnpm`)
+
+```bash
+# Development (proxies /api to http://127.0.0.1:8080)
+make frontend-dev
+
+# Typecheck, test, and build static PWA
+make frontend-typecheck
+make frontend-test
+make frontend-build
+
+# Combined single-binary builds (Mode 1 — embeds frontend/dist via Go embed.FS)
+make build-all
+make build-arm64-all
+
+# Capacitor Android & iOS sync
+make cap-sync
+make cap-android   # opens Android Studio
+make cap-ios       # opens Xcode (macOS only)
+```
+
+See [docs/DEPLOYMENT_TAILSCALE.md](docs/DEPLOYMENT_TAILSCALE.md) for complete Tailscale Serve (`tailscale serve --bg 8080`), Immich private HTTPS, external static hosting (Mode 2), and native mobile (Mode 3) instructions.
+
 ### Verification
 
 ```bash
@@ -173,6 +221,8 @@ go fmt ./...
 go vet ./...
 go test ./...
 go test -race ./...
+make frontend-typecheck
+make frontend-test
 ```
 
 ## API & Security Notes / Known Limitations

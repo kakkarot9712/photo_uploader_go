@@ -49,8 +49,14 @@ type PresignedRequest struct {
 // ListPage represents a single paginated listing result from object storage.
 type ListPage struct {
 	Objects               []ObjectInfo
+	CommonPrefixes        []string
 	NextContinuationToken string
 	IsTruncated           bool
+}
+
+// PrefixLister is optionally implemented by Store backends supporting scoped subfolder listing.
+type PrefixLister interface {
+	ListPrefix(ctx context.Context, relPrefix, continuationToken string, maxKeys int32, useDelimiter bool) (*ListPage, error)
 }
 
 // UsageStats summarizes total storage consumption under the configured prefix.
@@ -114,6 +120,29 @@ func NormalizePrefix(raw string) (string, error) {
 	cleaned := path.Clean(p)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
 		return "", ErrInvalidKey
+	}
+	return cleaned + "/", nil
+}
+
+// NormalizeRelativePrefix validates a relative folder path inside the configured R2 prefix.
+// An empty string means the root prefix itself. Non-empty paths are normalized with a trailing slash.
+func NormalizeRelativePrefix(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" || p == "/" {
+		return "", nil
+	}
+	if strings.HasPrefix(p, "/") || strings.Contains(p, "\\") || strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("%w: invalid relative folder path", ErrInvalidKey)
+	}
+	trimmed := strings.TrimRight(p, "/")
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("%w: invalid folder segment %q", ErrInvalidKey, seg)
+		}
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("%w: folder escapes allowed prefix", ErrInvalidKey)
 	}
 	return cleaned + "/", nil
 }

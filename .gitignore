@@ -15,8 +15,22 @@ photo-vault
 photo-vault-*
 *.test
 coverage.out
+web/dist/
+
+# Frontend & Capacitor build outputs
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.local
+frontend/android/app/build/
+frontend/android/.gradle/
+frontend/android/local.properties
+frontend/ios/App/Pods/
+frontend/ios/App/build/
 
 # Editor / OS
 .DS_Store
 .vscode/
 .idea/
+
+node_modules/

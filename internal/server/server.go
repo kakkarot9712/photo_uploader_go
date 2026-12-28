@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"path"
 	"strings"
 
 	"photo-vault/internal/auth"
@@ -17,14 +18,16 @@ const maxJSONBodyBytes = 1 << 20 // 1 MiB
 
 // Dependencies holds the handlers and services wired into the HTTP server.
 type Dependencies struct {
-	Logger  *slog.Logger
-	AuthSvc *auth.Service
+	Logger             *slog.Logger
+	AuthSvc            *auth.Service
+	CORSAllowedOrigins []string
 
 	Auth    *handler.AuthHandler
 	Uploads *handler.UploadHandler
 	Photos  *handler.PhotoHandler
 	Storage *handler.StorageHandler
 	Gallery *handler.GalleryHandler
+	Meta    *handler.MetaHandler
 	Health  *handler.HealthHandler
 }
 
@@ -46,6 +49,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	mux.Handle("POST /api/v1/uploads/batches", requireAuth(http.HandlerFunc(deps.Uploads.CreateBatch)))
 	mux.Handle("GET /api/v1/uploads/batches/{batchId}", requireAuth(http.HandlerFunc(deps.Uploads.GetBatch)))
 	mux.Handle("POST /api/v1/uploads/batches/{batchId}/complete", requireAuth(http.HandlerFunc(deps.Uploads.CompleteBatch)))
+	mux.Handle("POST /api/v1/uploads/batches/{batchId}/refresh", requireAuth(http.HandlerFunc(deps.Uploads.RefreshBatch)))
 	mux.Handle("DELETE /api/v1/uploads/batches/{batchId}", requireAuth(http.HandlerFunc(deps.Uploads.DeleteBatch)))
 
 	// Photo management
@@ -61,6 +65,11 @@ func NewHandler(deps Dependencies) http.Handler {
 	mux.Handle("POST /api/v1/gallery/scan", requireAuth(http.HandlerFunc(deps.Gallery.Scan)))
 	mux.Handle("GET /api/v1/gallery/status", requireAuth(http.HandlerFunc(deps.Gallery.Status)))
 
+	// App metadata & upload policy limits
+	if deps.Meta != nil {
+		mux.Handle("GET /api/v1/meta", requireAuth(http.HandlerFunc(deps.Meta.Get)))
+	}
+
 	// Unknown /api/ routes return JSON 404 rather than falling through to static HTML.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -68,21 +77,60 @@ func NewHandler(deps Dependencies) http.Handler {
 		_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"endpoint not found"}}` + "\n"))
 	})
 
-	// Embedded static frontend files
+	// Embedded static frontend files with SPA fallback (never intercepts /api/ routes).
 	staticSub, err := fs.Sub(web.Files, ".")
 	if err == nil {
 		fileServer := http.FileServer(http.FS(staticSub))
 		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, ".go") {
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"endpoint not found"}}` + "\n"))
+				return
+			}
+			cleanPath := path.Clean(r.URL.Path)
+			if strings.HasSuffix(cleanPath, ".go") {
 				http.NotFound(w, r)
 				return
 			}
-			fileServer.ServeHTTP(w, r)
+			trimmed := strings.TrimPrefix(cleanPath, "/")
+			if trimmed == "" {
+				w.Header().Set("Cache-Control", "no-cache")
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			if info, statErr := fs.Stat(staticSub, trimmed); statErr == nil && !info.IsDir() {
+				if strings.HasPrefix(trimmed, "assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				} else if trimmed == "index.html" || trimmed == "sw.js" || trimmed == "registerSW.js" || strings.HasSuffix(trimmed, ".webmanifest") {
+					w.Header().Set("Cache-Control", "no-cache")
+				}
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			// SPA fallback for client-side routes (e.g. /login, /upload, /photos, /settings).
+			// Missing static assets with file extensions still return 404.
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				if !strings.Contains(path.Base(cleanPath), ".") {
+					indexBytes, readErr := fs.ReadFile(staticSub, "index.html")
+					if readErr == nil {
+						w.Header().Set("Content-Type", "text/html; charset=utf-8")
+						w.Header().Set("Cache-Control", "no-cache")
+						w.WriteHeader(http.StatusOK)
+						if r.Method == http.MethodGet {
+							_, _ = w.Write(indexBytes)
+						}
+						return
+					}
+				}
+			}
+			http.NotFound(w, r)
 		})
 	}
 
 	var h http.Handler = mux
 	h = middleware.MaxBodySize(maxJSONBodyBytes)(h)
+	h = middleware.CORS(deps.CORSAllowedOrigins)(h)
 	h = middleware.SecurityHeaders(h)
 	h = middleware.RequestLogger(deps.Logger)(h)
 	h = middleware.Recoverer(deps.Logger)(h)

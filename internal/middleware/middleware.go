@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"photo-vault/internal/auth"
@@ -113,17 +114,72 @@ func MaxBodySize(limit int64) func(http.Handler) http.Handler {
 	}
 }
 
-// RequireAuth validates the session cookie and, for state-changing HTTP methods,
+// ExtractSessionToken reads the opaque session token from either the HttpOnly cookie
+// or an Authorization: Bearer header (used by native Capacitor clients).
+func ExtractSessionToken(r *http.Request) string {
+	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil && cookie.Value != "" {
+		return cookie.Value
+	}
+	authz := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authz) > 7 && strings.EqualFold(authz[:7], "bearer ") {
+		token := strings.TrimSpace(authz[7:])
+		if token != "" {
+			return token
+		}
+	}
+	return ""
+}
+
+// CORS applies an explicit origin allowlist with credential support.
+// If allowedOrigins is empty, no CORS headers are added (same-origin default).
+func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
+	allowed := make(map[string]struct{}, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		norm := strings.TrimRight(strings.TrimSpace(o), "/")
+		if norm != "" && norm != "*" {
+			allowed[norm] = struct{}{}
+		}
+	}
+	return func(next http.Handler) http.Handler {
+		if len(allowed) == 0 {
+			return next
+		}
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
+			if origin != "" {
+				w.Header().Add("Vary", "Origin")
+				if _, ok := allowed[origin]; ok {
+					h := w.Header()
+					h.Set("Access-Control-Allow-Origin", origin)
+					h.Set("Access-Control-Allow-Credentials", "true")
+					h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+					h.Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, Authorization, X-Auth-Mode")
+					h.Set("Access-Control-Max-Age", "3600")
+					if r.Method == http.MethodOptions {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+				} else if r.Method == http.MethodOptions {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// RequireAuth validates the session cookie or Bearer token and, for state-changing HTTP methods,
 // requires a matching X-CSRF-Token header.
 func RequireAuth(authSvc *auth.Service) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			cookie, err := r.Cookie(auth.SessionCookieName)
-			if err != nil || cookie.Value == "" {
+			token := ExtractSessionToken(r)
+			if token == "" {
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 				return
 			}
-			sess, err := authSvc.ValidateSession(r.Context(), cookie.Value)
+			sess, err := authSvc.ValidateSession(r.Context(), token)
 			if err != nil {
 				writeJSONError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session")
 				return

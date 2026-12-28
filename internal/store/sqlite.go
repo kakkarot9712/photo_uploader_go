@@ -391,6 +391,29 @@ WHERE status = ? AND expires_at > ?`,
 	return total, err
 }
 
+// CountPendingItems returns the count of active (non-expired) pending upload items.
+func (s *Store) CountPendingItems(ctx context.Context, now time.Time) (int64, error) {
+	var count int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT COUNT(*)
+FROM upload_items
+WHERE status = ? AND expires_at > ?`,
+		ItemStatusPending, now.UTC().Unix(),
+	).Scan(&count)
+	return count, err
+}
+
+// UpdateUploadItemRefresh resets a pending or expired item with a new expiry timestamp and clears its error.
+func (s *Store) UpdateUploadItemRefresh(ctx context.Context, itemID string, expiresAt, updatedAt time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+UPDATE upload_items
+SET status = ?, error_msg = '', expires_at = ?, updated_at = ?
+WHERE id = ?`,
+		ItemStatusPending, expiresAt.UTC().Unix(), updatedAt.UTC().Unix(), itemID,
+	)
+	return err
+}
+
 // ListExpiredPendingItems returns pending items whose presigned URL has expired.
 func (s *Store) ListExpiredPendingItems(ctx context.Context, now time.Time, limit int) ([]UploadItem, error) {
 	rows, err := s.db.QueryContext(ctx, `

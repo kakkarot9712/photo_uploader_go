@@ -215,13 +215,27 @@ func (r *R2Store) GetObjectRange(ctx context.Context, key string, start, end int
 
 // ListObjects lists a single paginated slice of objects strictly under the configured prefix.
 func (r *R2Store) ListObjects(ctx context.Context, continuationToken string, maxKeys int32) (*ListPage, error) {
+	return r.ListPrefix(ctx, "", continuationToken, maxKeys, false)
+}
+
+// ListPrefix lists a paginated slice of objects strictly under the configured prefix plus an optional
+// validated relative subfolder. When useDelimiter is true, direct child folders are returned in CommonPrefixes.
+func (r *R2Store) ListPrefix(ctx context.Context, relPrefix, continuationToken string, maxKeys int32, useDelimiter bool) (*ListPage, error) {
+	normRel, err := NormalizeRelativePrefix(relPrefix)
+	if err != nil {
+		return nil, err
+	}
+	fullPrefix := r.prefix + normRel
 	if maxKeys <= 0 || maxKeys > 1000 {
 		maxKeys = 50
 	}
 	input := &s3.ListObjectsV2Input{
 		Bucket:  aws.String(r.bucket),
-		Prefix:  aws.String(r.prefix),
+		Prefix:  aws.String(fullPrefix),
 		MaxKeys: aws.Int32(maxKeys),
+	}
+	if useDelimiter {
+		input.Delimiter = aws.String("/")
 	}
 	if continuationToken != "" {
 		input.ContinuationToken = aws.String(continuationToken)
@@ -250,8 +264,21 @@ func (r *R2Store) ListObjects(ctx context.Context, continuationToken string, max
 		})
 	}
 
+	var commonPrefixes []string
+	for _, cp := range out.CommonPrefixes {
+		p := aws.ToString(cp.Prefix)
+		if !strings.HasPrefix(p, r.prefix) {
+			continue
+		}
+		rel := strings.TrimPrefix(p, r.prefix)
+		if rel != "" && rel != normRel {
+			commonPrefixes = append(commonPrefixes, rel)
+		}
+	}
+
 	return &ListPage{
 		Objects:               objects,
+		CommonPrefixes:        commonPrefixes,
 		NextContinuationToken: aws.ToString(out.NextContinuationToken),
 		IsTruncated:           aws.ToBool(out.IsTruncated),
 	}, nil
