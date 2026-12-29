@@ -1,0 +1,625 @@
+package dev.photovault.app.ui.gallerypicker
+
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Collections
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
+import dev.photovault.app.core.model.UploadPolicy
+import dev.photovault.app.data.SelectedLocalPhoto
+import dev.photovault.app.media.DeviceAlbum
+import dev.photovault.app.media.DeviceMediaRepository
+import dev.photovault.app.media.DevicePhoto
+import dev.photovault.app.media.MediaAccessLevel
+import dev.photovault.app.media.MediaPermissions
+import dev.photovault.app.ui.components.EmptyStateView
+import dev.photovault.app.ui.theme.BrandColors
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GalleryPickerScreen(
+    mediaRepository: DeviceMediaRepository,
+    onBack: () -> Unit,
+    onConfirmSelection: (List<SelectedLocalPhoto>) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var accessLevel by remember { mutableStateOf(MediaPermissions.accessLevel(context)) }
+    var albums by remember { mutableStateOf<List<DeviceAlbum>>(emptyList()) }
+    var selectedAlbumId by remember { mutableStateOf(DeviceMediaRepository.ALL_ALBUMS_ID) }
+
+    val photos = remember { mutableStateListOf<DevicePhoto>() }
+    val selectedOrder = remember { mutableStateListOf<Long>() }
+    val photoById = remember { HashMap<Long, DevicePhoto>() }
+
+    var loading by remember { mutableStateOf(false) }
+    var loadingMore by remember { mutableStateOf(false) }
+    var hasMore by remember { mutableStateOf(false) }
+    var nextOffset by remember { mutableIntStateOf(0) }
+    var lightboxIndex by remember { mutableStateOf<Int?>(null) }
+
+    val gridState = rememberLazyGridState()
+
+    fun loadAlbum(albumId: String) {
+        selectedAlbumId = albumId
+        loading = true
+        scope.launch {
+            val page = mediaRepository.loadPhotosPage(albumId = albumId, offset = 0)
+            photos.clear()
+            photos.addAll(page.photos)
+            page.photos.forEach { photoById[it.id] = it }
+            hasMore = page.hasMore
+            nextOffset = page.nextOffset
+            loading = false
+            gridState.scrollToItem(0)
+        }
+    }
+
+    fun loadAllMedia() {
+        scope.launch {
+            albums = mediaRepository.loadAlbums()
+            loadAlbum(selectedAlbumId)
+        }
+    }
+
+    fun loadNextPage() {
+        if (loading || loadingMore || !hasMore) return
+        loadingMore = true
+        scope.launch {
+            val page = mediaRepository.loadPhotosPage(albumId = selectedAlbumId, offset = nextOffset)
+            photos.addAll(page.photos)
+            page.photos.forEach { photoById[it.id] = it }
+            hasMore = page.hasMore
+            nextOffset = page.nextOffset
+            loadingMore = false
+        }
+    }
+
+    fun toggleSelection(id: Long) {
+        val idx = selectedOrder.indexOf(id)
+        if (idx >= 0) {
+            selectedOrder.removeAt(idx)
+        } else {
+            selectedOrder.add(id)
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        accessLevel = MediaPermissions.accessLevel(context)
+        if (accessLevel != MediaAccessLevel.NONE) {
+            loadAllMedia()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        accessLevel = MediaPermissions.accessLevel(context)
+        if (accessLevel != MediaAccessLevel.NONE) {
+            loadAllMedia()
+        }
+    }
+
+    val shouldLoadMore by remember {
+        derivedStateOf {
+            val total = gridState.layoutInfo.totalItemsCount
+            val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total > 0 && lastVisible >= total - 18
+        }
+    }
+    LaunchedEffect(shouldLoadMore, hasMore, loading, loadingMore) {
+        if (shouldLoadMore && hasMore && !loading && !loadingMore) {
+            loadNextPage()
+        }
+    }
+
+    BackHandler(enabled = lightboxIndex != null) {
+        lightboxIndex = null
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text("Select Photos", fontWeight = FontWeight.Bold)
+                            if (selectedOrder.isNotEmpty()) {
+                                Text(
+                                    "${selectedOrder.size} selected",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                        }
+                    },
+                    actions = {
+                        if (selectedOrder.isNotEmpty()) {
+                            TextButton(onClick = { selectedOrder.clear() }) {
+                                Text("Clear")
+                            }
+                        }
+                    },
+                )
+            },
+            bottomBar = {
+                if (selectedOrder.isNotEmpty()) {
+                    Surface(
+                        shadowElevation = 8.dp,
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            val totalBytes = selectedOrder.sumOf { photoById[it]?.size ?: 0L }
+                            Column {
+                                Text(
+                                    "${selectedOrder.size} photo(s)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    UploadPolicy.formatBytes(totalBytes),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    val chosen = selectedOrder.mapNotNull { id ->
+                                        photoById[id]?.let { p ->
+                                            SelectedLocalPhoto(
+                                                contentUri = p.uri.toString(),
+                                                filename = p.filename,
+                                                mimeType = p.mimeType,
+                                                size = p.size,
+                                            )
+                                        }
+                                    }
+                                    onConfirmSelection(chosen)
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Text("Add ${selectedOrder.size} to Queue")
+                            }
+                        }
+                    }
+                }
+            },
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
+            ) {
+                if (accessLevel == MediaAccessLevel.NONE) {
+                    EmptyStateView(
+                        icon = Icons.Outlined.PhotoLibrary,
+                        title = "Allow access to photos",
+                        subtitle = "Photo Vault reads original photos directly from your device without modifying or compressing them.",
+                        actionLabel = "Grant photo access",
+                        onAction = { permissionLauncher.launch(MediaPermissions.requiredRequestPermissions()) },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    return@Column
+                }
+
+                if (accessLevel == MediaAccessLevel.LIMITED) {
+                    Surface(
+                        color = BrandColors.Amber100,
+                        contentColor = BrandColors.Amber700,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "Limited photo access granted",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { permissionLauncher.launch(MediaPermissions.requiredRequestPermissions()) },
+                            ) {
+                                Text("Manage access")
+                            }
+                        }
+                    }
+                }
+
+                // Album chips
+                if (albums.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(albums, key = { it.id }) { album ->
+                            FilterChip(
+                                selected = album.id == selectedAlbumId,
+                                onClick = { if (album.id != selectedAlbumId) loadAlbum(album.id) },
+                                label = {
+                                    Text("${album.name} (${album.count})", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
+                            )
+                        }
+                    }
+                }
+
+                when {
+                    loading -> {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    }
+
+                    photos.isEmpty() -> {
+                        EmptyStateView(
+                            icon = Icons.Outlined.Collections,
+                            title = "No photos in this album",
+                            subtitle = "Choose another album or grant access to more photos.",
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    else -> {
+                        LazyVerticalGrid(
+                            state = gridState,
+                            columns = GridCells.Fixed(3),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            itemsIndexed(
+                                items = photos,
+                                key = { _, item -> item.id },
+                                contentType = { _, _ -> "photo_tile" },
+                            ) { index, photo ->
+                                val orderNumber by remember(photo.id) {
+                                    derivedStateOf {
+                                        val idx = selectedOrder.indexOf(photo.id)
+                                        if (idx >= 0) idx + 1 else null
+                                    }
+                                }
+                                GalleryPhotoTile(
+                                    photo = photo,
+                                    selectionNumber = orderNumber,
+                                    onToggleSelect = { toggleSelection(photo.id) },
+                                    onOpenPreview = { lightboxIndex = index },
+                                )
+                            }
+                            if (loadingMore) {
+                                item {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(1f),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Full-screen swipeable lightbox preview
+        val activeLightbox = lightboxIndex
+        if (activeLightbox != null && photos.isNotEmpty()) {
+            PhotoLightboxOverlay(
+                photos = photos,
+                initialIndex = activeLightbox.coerceIn(0, photos.lastIndex),
+                selectedOrder = selectedOrder,
+                onToggleSelect = { toggleSelection(it) },
+                onClose = { lightboxIndex = null },
+            )
+        }
+    }
+}
+
+@Composable
+private fun GalleryPhotoTile(
+    photo: DevicePhoto,
+    selectionNumber: Int?,
+    onToggleSelect: () -> Unit,
+    onOpenPreview: () -> Unit,
+) {
+    val context = LocalContext.current
+    val request = remember(photo.uri) {
+        ImageRequest.Builder(context)
+            .data(photo.uri)
+            .size(360)
+            .crossfade(false)
+            .build()
+    }
+    val selected = selectionNumber != null
+
+    Box(
+        modifier = Modifier
+            .aspectRatio(1f)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(onClick = onToggleSelect),
+    ) {
+        AsyncImage(
+            model = request,
+            contentDescription = photo.filename,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (selected) {
+                        Modifier
+                            .padding(4.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    } else {
+                        Modifier
+                    },
+                ),
+        )
+
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.18f)),
+            )
+        }
+
+        // Selection number badge (top-right)
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(6.dp)
+                .size(24.dp)
+                .clip(CircleShape)
+                .background(
+                    if (selected) BrandColors.Sky600 else Color.Black.copy(alpha = 0.35f),
+                )
+                .border(
+                    width = 1.5.dp,
+                    color = Color.White,
+                    shape = CircleShape,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selectionNumber != null) {
+                Text(
+                    text = selectionNumber.toString(),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        // Preview expand button (bottom-right)
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(4.dp)
+                .size(26.dp)
+                .clip(CircleShape)
+                .background(Color.Black.copy(alpha = 0.45f))
+                .clickable(onClick = onOpenPreview),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.OpenInFull,
+                contentDescription = "Preview",
+                tint = Color.White,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PhotoLightboxOverlay(
+    photos: List<DevicePhoto>,
+    initialIndex: Int,
+    selectedOrder: List<Long>,
+    onToggleSelect: (Long) -> Unit,
+    onClose: () -> Unit,
+) {
+    val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { photos.size })
+    val currentPhoto = photos[pagerState.currentPage]
+    val selectedNum = selectedOrder.indexOf(currentPhoto.id).takeIf { it >= 0 }?.plus(1)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize(),
+        ) { page ->
+            val photo = photos[page]
+            var scale by remember(photo.id) { mutableStateOf(1f) }
+            var offsetX by remember(photo.id) { mutableStateOf(0f) }
+            var offsetY by remember(photo.id) { mutableStateOf(0f) }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(photo.id) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (scale * zoom).coerceIn(1f, 4f)
+                            scale = newScale
+                            if (newScale > 1f) {
+                                offsetX += pan.x
+                                offsetY += pan.y
+                            } else {
+                                offsetX = 0f
+                                offsetY = 0f
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                AsyncImage(
+                    model = photo.uri,
+                    contentDescription = photo.filename,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offsetX
+                            translationY = offsetY
+                        },
+                )
+            }
+        }
+
+        // Top overlay bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.55f))
+                .statusBarsPadding()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            IconButton(onClick = onClose) {
+                Icon(Icons.Rounded.Close, contentDescription = "Close preview", tint = Color.White)
+            }
+            Text(
+                text = "${pagerState.currentPage + 1} / ${photos.size}",
+                color = Color.White,
+                style = MaterialTheme.typography.titleSmall,
+            )
+            IconButton(onClick = { onToggleSelect(currentPhoto.id) }) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(if (selectedNum != null) BrandColors.Sky500 else Color.Transparent)
+                        .border(2.dp, Color.White, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selectedNum != null) {
+                        Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+
+        // Bottom info strip
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.6f))
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            Text(
+                text = currentPhoto.filename,
+                color = Color.White,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "${UploadPolicy.formatBytes(currentPhoto.size)}" +
+                    (if (currentPhoto.width > 0 && currentPhoto.height > 0) " • ${currentPhoto.width}×${currentPhoto.height}" else "") +
+                    (if (currentPhoto.bucketName.isNotBlank()) " • ${currentPhoto.bucketName}" else ""),
+                color = Color.White.copy(alpha = 0.8f),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}

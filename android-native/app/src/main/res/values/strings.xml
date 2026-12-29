@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Photo Vault</string>
+    <string name="upload_notification_channel_name">Photo Uploads</string>
+    <string name="upload_notification_channel_description">Progress and status notifications for background photo uploads to R2.</string>
+</resources>
