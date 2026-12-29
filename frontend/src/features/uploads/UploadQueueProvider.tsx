@@ -44,6 +44,8 @@ export interface UploadQueueItem {
   folder?: string;
   /** Relative subfolder derived from a directory upload/drop (excluding destination prefix). */
   relativeFolder?: string;
+  /** True when the user explicitly assigned a per-photo album/prefix override. */
+  hasCustomFolder?: boolean;
   contentType: string;
   size: number;
   state: QueueItemState;
@@ -78,6 +80,8 @@ interface UploadQueueContextValue {
     targetFolder?: string,
   ) => void;
   applyTargetFolderToQueued: (targetFolder: string) => void;
+  setItemFolder: (id: string, folder: string) => { value: string; error?: string };
+  resetItemFolder: (id: string, defaultTargetFolder: string) => void;
   startUploads: (concurrency: number, meta?: AppMetaResponse | null) => Promise<void>;
   cancelItem: (id: string) => void;
   cancelAll: () => void;
@@ -174,7 +178,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       updateItems((prev) => {
         let changed = false;
         const next = prev.map((it) => {
-          if (it.state !== 'queued') return it;
+          if (it.state !== 'queued' || it.hasCustomFolder) return it;
           const resolved = joinFolderPrefixes(baseNorm.value, it.relativeFolder) || undefined;
           if (it.folder === resolved) return it;
           changed = true;
@@ -182,6 +186,37 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
         });
         return changed ? next : prev;
       });
+    },
+    [updateItems],
+  );
+
+  const setItemFolder = useCallback(
+    (id: string, folder: string) => {
+      const norm = normalizeFolderPrefix(folder);
+      if (norm.error) {
+        return norm;
+      }
+      patchItem(id, {
+        folder: norm.value || undefined,
+        hasCustomFolder: true,
+      });
+      return norm;
+    },
+    [patchItem],
+  );
+
+  const resetItemFolder = useCallback(
+    (id: string, defaultTargetFolder: string) => {
+      const baseNorm = normalizeFolderPrefix(defaultTargetFolder);
+      updateItems((prev) =>
+        prev.map((it) => {
+          if (it.id !== id) return it;
+          const resolved = baseNorm.error
+            ? it.relativeFolder
+            : joinFolderPrefixes(baseNorm.value, it.relativeFolder) || undefined;
+          return { ...it, folder: resolved, hasCustomFolder: false };
+        }),
+      );
     },
     [updateItems],
   );
@@ -626,6 +661,8 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       ...stats,
       enqueueFiles,
       applyTargetFolderToQueued,
+      setItemFolder,
+      resetItemFolder,
       startUploads,
       cancelItem,
       cancelAll,
@@ -641,6 +678,8 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       stats,
       enqueueFiles,
       applyTargetFolderToQueued,
+      setItemFolder,
+      resetItemFolder,
       startUploads,
       cancelItem,
       cancelAll,

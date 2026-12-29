@@ -200,7 +200,7 @@ describe('photos & upload pages', () => {
     await user.upload(folderInput, file);
 
     expect(await screen.findByText('beach.jpg')).toBeInTheDocument();
-    expect(screen.getByText(/Trips\/Goa\/Day1\//)).toBeInTheDocument();
+    expect(screen.getByText('Trips/Goa/Day1')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /upload 1 photo/i }));
     await waitFor(() => {
@@ -361,5 +361,99 @@ describe('photos & upload pages', () => {
       expect(submittedBody).not.toBeNull();
     });
     expect(submittedBody!.files[0].folder).toBe('Events/Birthday/');
+  });
+
+  it('allows assigning different albums/prefixes per photo and preserves overrides', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/upload');
+
+    const createObjectURLSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-preview');
+    const revokeObjectURLSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    let submittedBody: { files: Array<{ filename: string; folder?: string }> } | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/auth/session')) {
+          return new Response(
+            JSON.stringify({
+              authenticated: true,
+              username: 'admin',
+              csrfToken: 'csrf-123',
+              expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/meta')) {
+          return new Response(
+            JSON.stringify({
+              version: '1.0.0',
+              maxUploadSizeBytes: 100 * 1024 * 1024,
+              maxBatchSize: 100,
+              maxStorageBytes: 30 * 1024 * 1024 * 1024,
+              allowedMimeTypes: ['image/jpeg'],
+              presignedUrlTtlSeconds: 600,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/v1/photos?')) {
+          return new Response(
+            JSON.stringify({ photos: [], folders: ['Family/'], hasMore: false }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/uploads/batches') && init?.method === 'POST') {
+          submittedBody = JSON.parse(String(init.body));
+          return new Response(JSON.stringify({ error: { code: 'stop', message: 'stop' } }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }),
+    );
+
+    render(<App />);
+    await screen.findByRole('heading', { name: /upload photos/i });
+
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const f1 = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], 'first.jpg', { type: 'image/jpeg' });
+    const f2 = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], 'second.jpg', { type: 'image/jpeg' });
+    await user.upload(fileInput, [f1, f2]);
+
+    expect(await screen.findByText('first.jpg')).toBeInTheDocument();
+    expect(screen.getByText('second.jpg')).toBeInTheDocument();
+
+    // Assign first.jpg -> Family via quick pick (or input).
+    await user.click(screen.getByRole('button', { name: /set album for first\.jpg/i }));
+    const firstInput = screen.getByLabelText(/album name/i);
+    await user.clear(firstInput);
+    await user.type(firstInput, 'Family');
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+
+    // Assign second.jpg -> Trips/Goa.
+    await user.click(screen.getByRole('button', { name: /set album for second\.jpg/i }));
+    const secondInput = screen.getByLabelText(/album name/i);
+    await user.clear(secondInput);
+    await user.type(secondInput, 'Trips/Goa');
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+
+    // Change default destination afterward; custom per-photo overrides must remain intact.
+    await user.type(screen.getByLabelText(/destination folder/i), 'Events');
+
+    await user.click(screen.getByRole('button', { name: /upload 2 photos/i }));
+    await waitFor(() => {
+      expect(submittedBody).not.toBeNull();
+    });
+    expect(submittedBody!.files).toEqual([
+      expect.objectContaining({ filename: 'first.jpg', folder: 'Family/' }),
+      expect.objectContaining({ filename: 'second.jpg', folder: 'Trips/Goa/' }),
+    ]);
+
+    createObjectURLSpy.mockRestore();
+    revokeObjectURLSpy.mockRestore();
   });
 });

@@ -22,9 +22,10 @@ import { Card } from '../components/Card';
 import { DeviceGalleryPicker } from '../components/DeviceGalleryPicker';
 import { EmptyState } from '../components/EmptyState';
 import { StatusBadge } from '../components/StatusBadge';
-import { useUploadQueue, type QueueItemState } from '../features/uploads/UploadQueueProvider';
+import { useUploadQueue, type QueueItemState, type UploadQueueItem } from '../features/uploads/UploadQueueProvider';
 import { useSettings } from '../hooks/useSettings';
 import { isDeviceGallerySupported } from '../platform/device-gallery';
+import { subscribeBackButton } from '../platform/lifecycle';
 import {
   extractDroppedPickedFiles,
   extractRelativeFolder,
@@ -113,6 +114,9 @@ export function UploadPage() {
   const [newFolderError, setNewFolderError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<QueueViewMode>(readInitialViewMode);
   const [galleryPickerOpen, setGalleryPickerOpen] = useState(false);
+  const [editingItemId, setEditingItemId] = useState<string | null>(null);
+  const [itemFolderDraft, setItemFolderDraft] = useState('');
+  const [itemFolderError, setItemFolderError] = useState<string | null>(null);
   const { concurrency } = useSettings();
   const hasNativeGallery = isDeviceGallerySupported();
   const {
@@ -126,6 +130,8 @@ export function UploadPage() {
     counts,
     enqueueFiles,
     applyTargetFolderToQueued,
+    setItemFolder,
+    resetItemFolder,
     startUploads,
     cancelItem,
     cancelAll,
@@ -199,6 +205,64 @@ export function UploadPage() {
   }, [browseFolder]);
 
   const folderCheck = normalizeFolderPrefix(targetFolder);
+
+  const editingItem: UploadQueueItem | null = useMemo(
+    () => (editingItemId ? items.find((it) => it.id === editingItemId) ?? null : null),
+    [editingItemId, items],
+  );
+
+  // Suggested albums/prefixes for per-photo assignment (existing R2, newly created, and active queue overrides).
+  const suggestionFolders = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of remoteFolders) set.add(f);
+    for (const f of createdFolders) set.add(f);
+    if (folderCheck.value && !folderCheck.error) set.add(folderCheck.value);
+    for (const it of items) {
+      if (it.folder) set.add(it.folder);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [createdFolders, folderCheck.error, folderCheck.value, items, remoteFolders]);
+
+  const openItemFolderEditor = (item: UploadQueueItem) => {
+    setEditingItemId(item.id);
+    setItemFolderDraft(item.folder ?? '');
+    setItemFolderError(null);
+  };
+
+  const closeItemFolderEditor = () => {
+    setEditingItemId(null);
+    setItemFolderDraft('');
+    setItemFolderError(null);
+  };
+
+  const commitItemFolder = (rawFolder: string) => {
+    if (!editingItem) return;
+    const res = setItemFolder(editingItem.id, rawFolder);
+    if (res.error) {
+      setItemFolderError(res.error);
+      return;
+    }
+    if (res.value && !remoteFolders.includes(res.value)) {
+      setCreatedFolders((prev) => (prev.includes(res.value) ? prev : [...prev, res.value]));
+    }
+    closeItemFolderEditor();
+  };
+
+  useEffect(() => {
+    if (!editingItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeItemFolderEditor();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    const unsubBack = subscribeBackButton(() => {
+      closeItemFolderEditor();
+      return true;
+    });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      unsubBack();
+    };
+  }, [editingItem]);
 
   const selectFolder = (folderPath: string) => {
     setBrowseFolder(folderPath);
@@ -729,15 +793,33 @@ export function UploadPage() {
                     {item.file.name}
                   </p>
                   <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                    {item.folder && (
-                      <span className="font-medium text-sky-700 dark:text-sky-400">
-                        {item.folder}
-                        {' • '}
-                      </span>
-                    )}
                     {formatBytes(item.size)}
                     {item.state === 'uploading' && ` • ${pct}%`}
                   </p>
+                  <div className="mt-1.5">
+                    {item.state === 'queued' ? (
+                      <button
+                        type="button"
+                        aria-label={`Set album for ${item.file.name}`}
+                        onClick={() => openItemFolderEditor(item)}
+                        className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+                          item.folder
+                            ? 'border-sky-200 bg-sky-50 text-sky-700 hover:border-sky-400 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-sky-300 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                        }`}
+                      >
+                        <Folder className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate">
+                          {item.folder ? item.folder.replace(/\/+$/, '') : 'Set album'}
+                        </span>
+                      </button>
+                    ) : item.folder ? (
+                      <span className="inline-flex max-w-full items-center gap-1 text-[11px] font-medium text-sky-700 dark:text-sky-400">
+                        <Folder className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{item.folder.replace(/\/+$/, '')}</span>
+                      </span>
+                    ) : null}
+                  </div>
                   {item.error && (
                     <p className="mt-0.5 line-clamp-2 text-[11px] text-rose-600 dark:text-rose-400">
                       {item.error}
@@ -770,18 +852,39 @@ export function UploadPage() {
                       <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
                     </div>
                     <p className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
-                      {item.folder && (
-                        <span className="font-medium text-sky-700 dark:text-sky-400">
-                          {item.folder}
-                          {' • '}
-                        </span>
-                      )}
                       {formatBytes(item.size)}
                       {item.state === 'uploading' && ` • ${pct}%`}
                       {item.state === 'uploading' &&
                         item.speedBps > 0 &&
                         ` • ${formatSpeed(item.speedBps)}`}
                     </p>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      {item.state === 'queued' ? (
+                        <button
+                          type="button"
+                          aria-label={`Set album for ${item.file.name}`}
+                          onClick={() => openItemFolderEditor(item)}
+                          className={`inline-flex max-w-full items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium transition-colors ${
+                            item.folder
+                              ? 'border-sky-200 bg-sky-50 text-sky-700 hover:border-sky-400 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                              : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-sky-300 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          <Folder className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate">
+                            {item.folder ? item.folder.replace(/\/+$/, '') : 'Set album'}
+                          </span>
+                          {item.hasCustomFolder && (
+                            <span className="text-[10px] opacity-70">(custom)</span>
+                          )}
+                        </button>
+                      ) : item.folder ? (
+                        <span className="inline-flex max-w-full items-center gap-1 text-xs font-medium text-sky-700 dark:text-sky-400">
+                          <Folder className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate">{item.folder}</span>
+                        </span>
+                      ) : null}
+                    </div>
                     {item.error && (
                       <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">{item.error}</p>
                     )}
@@ -849,6 +952,117 @@ export function UploadPage() {
           onClose={() => setGalleryPickerOpen(false)}
           onAddFiles={(files) => handleFiles(files)}
         />
+      )}
+
+      {/* Per-photo album / R2 prefix modal */}
+      {editingItem && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Album for ${editingItem.file.name}`}
+          onClick={closeItemFolderEditor}
+          className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 p-0 sm:items-center sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-t-2xl border border-slate-200 bg-white pt-4 pr-[calc(1rem+var(--safe-right))] pb-[calc(1rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] shadow-xl sm:rounded-2xl sm:p-5 dark:border-slate-800 dark:bg-slate-900"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="h-11 w-11 shrink-0 overflow-hidden rounded-lg bg-slate-100 dark:bg-slate-800">
+                  <QueueThumbnail file={editingItem.file} alt={editingItem.file.name} />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Album / R2 prefix
+                  </h2>
+                  <p className="truncate text-xs text-slate-500 dark:text-slate-400">
+                    {editingItem.file.name}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close album selector"
+                onClick={closeItemFolderEditor}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <form
+              className="mt-4 space-y-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                commitItemFolder(itemFolderDraft);
+              }}
+            >
+              <label
+                htmlFor="per-photo-folder-input"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Album name (or nested prefix like Trips/Goa)
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="per-photo-folder-input"
+                  type="text"
+                  autoFocus
+                  placeholder="e.g. Family or Trips/Goa"
+                  value={itemFolderDraft}
+                  onChange={(e) => {
+                    setItemFolderDraft(e.target.value);
+                    if (itemFolderError) setItemFolderError(null);
+                  }}
+                  className="block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <Button type="submit" size="sm">
+                  Apply
+                </Button>
+              </div>
+              {itemFolderError && (
+                <p className="text-xs text-rose-600 dark:text-rose-400">{itemFolderError}</p>
+              )}
+            </form>
+
+            <div className="mt-4">
+              <p className="mb-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Quick pick
+              </p>
+              <div className="flex max-h-44 flex-wrap gap-1.5 overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetItemFolder(editingItem.id, targetFolder);
+                    closeItemFolderEditor();
+                  }}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  Use default{folderCheck.value ? ` (${folderCheck.value.replace(/\/+$/, '')})` : ' (YYYY/MM)'}
+                </button>
+                {suggestionFolders.map((f) => {
+                  const active = editingItem.folder === f;
+                  return (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => commitItemFolder(f)}
+                      className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                        active
+                          ? 'border-sky-500 bg-sky-50 text-sky-700 dark:border-sky-500 dark:bg-sky-950/60 dark:text-sky-300'
+                          : 'border-slate-200 bg-white text-slate-700 hover:border-sky-300 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200'
+                      }`}
+                    >
+                      <Folder className="h-3 w-3 shrink-0 text-sky-500" aria-hidden="true" />
+                      <span>{f.replace(/\/+$/, '')}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
