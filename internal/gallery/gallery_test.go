@@ -102,7 +102,7 @@ func TestRcloneClient(t *testing.T) {
 	if err := client.Refresh(ctx, []string{"galleries/personal/2026/12/test.jpg"}); err != nil {
 		t.Fatalf("Refresh failed: %v", err)
 	}
-	if refreshBody["fs"] != "r2:galleries" || refreshBody["dir"] != "2026/12" || refreshBody["recursive"] != true {
+	if refreshBody["fs"] != "r2:galleries" || refreshBody["dir"] != "2026/12" || refreshBody["recursive"] != "true" {
 		t.Fatalf("unexpected vfs/refresh body: %v", refreshBody)
 	}
 	if err := client.ConfirmPathState(ctx, "galleries/personal/2026/12/test.jpg", true); err != nil {
@@ -187,7 +187,7 @@ func TestRcloneVFSSelectionAndHealthErrors(t *testing.T) {
 			cfgVFSName:    "r2:galleries",
 			mountPath:     mountDir,
 			mountInfoFile: healthyMountInfo,
-			wantErr:       "vfs/stats",
+			wantErr:       "vfs error",
 		},
 		{
 			name:          "mount path not present in mountinfo",

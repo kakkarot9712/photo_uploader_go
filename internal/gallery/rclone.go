@@ -281,7 +281,7 @@ func (c *RcloneClient) Refresh(ctx context.Context, objectKeys []string) error {
 	}
 	payload := map[string]any{
 		"fs":        vfsName,
-		"recursive": true,
+		"recursive": "true",
 	}
 	if len(objectKeys) > 0 {
 		dirs := uniqueDirs(objectKeys, c.r2Prefix)
@@ -486,6 +486,16 @@ func (c *RcloneClient) post(ctx context.Context, endpoint string, payload map[st
 
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var rcErr struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(respBody, &rcErr) == nil && strings.TrimSpace(rcErr.Error) != "" {
+			msg := strings.TrimSpace(rcErr.Error)
+			if len(msg) > 256 {
+				msg = msg[:256]
+			}
+			return nil, fmt.Errorf("rclone %s returned status %d: %s", endpoint, resp.StatusCode, msg)
+		}
 		return nil, fmt.Errorf("rclone %s returned status %d", endpoint, resp.StatusCode)
 	}
 	return respBody, nil
