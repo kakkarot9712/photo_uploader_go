@@ -14,10 +14,9 @@ import {
   setCsrfToken,
   setUnauthorizedHandler,
 } from '../api/client';
-import { isNativePlatform } from '../platform';
 import {
-  clearNativeSessionToken,
-  saveNativeSessionToken,
+  clearSessionToken,
+  saveSessionToken,
 } from '../platform/auth-storage';
 import { subscribeAppResume } from '../platform/lifecycle';
 import type { SessionResponse } from '../types/api';
@@ -45,7 +44,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const clearAuthState = useCallback(
     async (expired: boolean) => {
       setCsrfToken(null);
-      await clearNativeSessionToken();
+      await clearSessionToken();
       setSession(null);
       setSessionExpired(expired);
       queryClient.clear();
@@ -65,7 +64,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setBackendUnreachable(true);
       } else {
         setCsrfToken(null);
-        await clearNativeSessionToken();
+        await clearSessionToken();
         setSession(null);
         setBackendUnreachable(false);
       }
@@ -96,10 +95,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (username: string, password: string) => {
     const data = await api.login({ username, password });
-    setCsrfToken(data.csrfToken);
-    if (isNativePlatform() && data.sessionToken) {
-      await saveNativeSessionToken(data.sessionToken);
+    if (!data.sessionToken) {
+      throw new ApiError('Login response did not include a session token.', 500, 'invalid_response');
     }
+    setCsrfToken(data.csrfToken);
+    await saveSessionToken(data.sessionToken);
     setSession({
       authenticated: data.authenticated,
       username: data.username,

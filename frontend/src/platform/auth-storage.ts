@@ -1,42 +1,61 @@
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { isNativePlatform } from './index';
 
-const SESSION_TOKEN_KEY = 'pv_native_session_token';
+const SESSION_TOKEN_KEY = 'pv_session_token';
 const BACKEND_URL_KEY = 'pv_server_base_url';
 
-// In-memory fallback only for current tab lifetime (never persisted to localStorage for tokens).
+// In-memory cache for current tab/app lifetime.
 let inMemoryToken: string | null = null;
 
 /**
- * Stores the opaque session token strictly in OS secure storage (Keychain / Keystore)
- * on Capacitor native platforms. On web/PWA, HttpOnly cookies are used instead and this is a no-op.
+ * Stores the opaque Bearer session token:
+ * - On Capacitor native platforms: OS secure storage (Keychain / Keystore).
+ * - On web/PWA: localStorage so sessions persist across page reloads and tabs.
  */
-export async function saveNativeSessionToken(token: string | null): Promise<void> {
+export async function saveSessionToken(token: string | null): Promise<void> {
   inMemoryToken = token;
-  if (!isNativePlatform()) {
+  if (isNativePlatform()) {
+    try {
+      if (token) {
+        await SecureStorage.set(SESSION_TOKEN_KEY, token);
+      } else {
+        await SecureStorage.remove(SESSION_TOKEN_KEY);
+      }
+    } catch {
+      // Keep in-memory copy so current app session continues working.
+    }
     return;
   }
   try {
     if (token) {
-      await SecureStorage.set(SESSION_TOKEN_KEY, token);
+      localStorage.setItem(SESSION_TOKEN_KEY, token);
     } else {
-      await SecureStorage.remove(SESSION_TOKEN_KEY);
+      localStorage.removeItem(SESSION_TOKEN_KEY);
     }
   } catch {
-    // Keep in-memory copy so current app session continues working safely.
+    // Ignore storage unavailability (private browsing, etc.).
   }
 }
 
-export async function loadNativeSessionToken(): Promise<string | null> {
-  if (!isNativePlatform()) {
-    return null;
-  }
+export async function loadSessionToken(): Promise<string | null> {
   if (inMemoryToken) {
     return inMemoryToken;
   }
+  if (isNativePlatform()) {
+    try {
+      const val = await SecureStorage.get(SESSION_TOKEN_KEY);
+      if (typeof val === 'string' && val.length > 0) {
+        inMemoryToken = val;
+        return val;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
   try {
-    const val = await SecureStorage.get(SESSION_TOKEN_KEY);
-    if (typeof val === 'string' && val.length > 0) {
+    const val = localStorage.getItem(SESSION_TOKEN_KEY);
+    if (val && val.length > 0) {
       inMemoryToken = val;
       return val;
     }
@@ -46,15 +65,20 @@ export async function loadNativeSessionToken(): Promise<string | null> {
   }
 }
 
-export async function clearNativeSessionToken(): Promise<void> {
+export async function clearSessionToken(): Promise<void> {
   inMemoryToken = null;
-  if (!isNativePlatform()) {
+  if (isNativePlatform()) {
+    try {
+      await SecureStorage.remove(SESSION_TOKEN_KEY);
+    } catch {
+      // Ignore removal errors when already absent.
+    }
     return;
   }
   try {
-    await SecureStorage.remove(SESSION_TOKEN_KEY);
+    localStorage.removeItem(SESSION_TOKEN_KEY);
   } catch {
-    // Ignore removal errors when already absent.
+    // Ignore storage unavailability.
   }
 }
 

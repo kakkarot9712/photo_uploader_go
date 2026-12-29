@@ -23,9 +23,6 @@ import (
 )
 
 const (
-	// SessionCookieName is the HTTP-only cookie storing the opaque session token.
-	SessionCookieName = "pv_session"
-
 	argon2Memory      uint32 = 32 * 1024 // 32 MiB — balanced for Raspberry Pi
 	argon2Iterations  uint32 = 2
 	argon2Parallelism uint8  = 1
@@ -74,7 +71,7 @@ func (s *Service) SetClock(fn func() time.Time) {
 }
 
 // Login validates credentials and creates a new server-side session.
-// It returns the opaque session token (for the HttpOnly cookie) and SessionInfo.
+// It returns the opaque Bearer session token and SessionInfo.
 func (s *Service) Login(ctx context.Context, username, password string) (string, *SessionInfo, error) {
 	userMatch := subtle.ConstantTimeCompare([]byte(username), []byte(s.adminUsername)) == 1
 	passMatch, err := VerifyPassword(password, s.passwordHash)

@@ -1,6 +1,5 @@
 import type { ApiErrorEnvelope } from '../types/api';
-import { isNativePlatform } from '../platform';
-import { getSavedServerBaseUrl, loadNativeSessionToken } from '../platform/auth-storage';
+import { getSavedServerBaseUrl, loadSessionToken } from '../platform/auth-storage';
 import { normalizeBaseUrl } from '../utils/upload-policy';
 
 export class ApiError extends Error {
@@ -61,7 +60,6 @@ export interface RequestOptions extends Omit<RequestInit, 'body'> {
   body?: unknown;
   skipAuthCallback?: boolean;
   skipCsrf?: boolean;
-  authModeHeader?: boolean;
 }
 
 const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -74,14 +72,9 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     headers.set('Content-Type', 'application/json');
   }
 
-  if (isNativePlatform()) {
-    const nativeToken = await loadNativeSessionToken();
-    if (nativeToken && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${nativeToken}`);
-    }
-    if (options.authModeHeader) {
-      headers.set('X-Auth-Mode', 'bearer');
-    }
+  const token = await loadSessionToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
   }
 
   if (STATE_CHANGING_METHODS.has(method) && !options.skipCsrf && inMemoryCsrfToken) {
@@ -95,7 +88,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
       ...options,
       method,
       headers,
-      credentials: 'include',
+      credentials: 'omit',
       cache: 'no-store',
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });

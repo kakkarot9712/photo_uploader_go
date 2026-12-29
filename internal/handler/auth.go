@@ -15,41 +15,24 @@ import (
 
 // AuthHandler handles login, logout, and session inspection endpoints.
 type AuthHandler struct {
-	authSvc        *auth.Service
-	limiter        *auth.LoginRateLimiter
-	cookieSecure   bool
-	cookieSameSite http.SameSite
-	trustProxy     bool
-	logger         *slog.Logger
+	authSvc    *auth.Service
+	limiter    *auth.LoginRateLimiter
+	trustProxy bool
+	logger     *slog.Logger
 }
 
 // NewAuthHandler constructs a new AuthHandler.
 func NewAuthHandler(
 	authSvc *auth.Service,
 	limiter *auth.LoginRateLimiter,
-	cookieSecure bool,
 	trustProxy bool,
 	logger *slog.Logger,
 ) *AuthHandler {
 	return &AuthHandler{
-		authSvc:        authSvc,
-		limiter:        limiter,
-		cookieSecure:   cookieSecure,
-		cookieSameSite: http.SameSiteLaxMode,
-		trustProxy:     trustProxy,
-		logger:         logger,
-	}
-}
-
-// SetCookieSameSite configures the SameSite attribute for the session cookie.
-func (h *AuthHandler) SetCookieSameSite(mode string) {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "strict":
-		h.cookieSameSite = http.SameSiteStrictMode
-	case "none":
-		h.cookieSameSite = http.SameSiteNoneMode
-	default:
-		h.cookieSameSite = http.SameSiteLaxMode
+		authSvc:    authSvc,
+		limiter:    limiter,
+		trustProxy: trustProxy,
+		logger:     logger,
 	}
 }
 
@@ -103,28 +86,13 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.limiter.Reset(clientIP)
-	http.SetCookie(w, &http.Cookie{
-		Name:     auth.SessionCookieName,
-		Value:    rawToken,
-		Path:     "/",
-		Expires:  sess.ExpiresAt,
-		MaxAge:   int(h.authSvc.SessionTTL().Seconds()),
-		HttpOnly: true,
-		Secure:   h.cookieSecure,
-		SameSite: h.cookieSameSite,
-	})
-
-	resp := sessionResponse{
+	writeJSON(w, http.StatusOK, sessionResponse{
 		Authenticated: true,
 		Username:      sess.Username,
 		CSRFToken:     sess.CSRFToken,
 		ExpiresAt:     sess.ExpiresAt,
-	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Auth-Mode")), "bearer") {
-		resp.SessionToken = rawToken
-	}
-
-	writeJSON(w, http.StatusOK, resp)
+		SessionToken:  rawToken,
+	})
 }
 
 // Logout handles POST /api/v1/auth/logout.
@@ -136,16 +104,6 @@ func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     auth.SessionCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		Expires:  time.Unix(0, 0).UTC(),
-		HttpOnly: true,
-		Secure:   h.cookieSecure,
-		SameSite: h.cookieSameSite,
-	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

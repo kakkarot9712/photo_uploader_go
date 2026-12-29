@@ -60,9 +60,6 @@ func TestLoadFromLookupValid(t *testing.T) {
 	if cfg.PresignedURLTTL != 10*time.Minute {
 		t.Fatalf("expected default presign TTL 10m, got %v", cfg.PresignedURLTTL)
 	}
-	if !cfg.CookieSecure {
-		t.Fatalf("expected CookieSecure default true")
-	}
 	if len(cfg.AllowedMIMETypes) != 8 {
 		t.Fatalf("expected 8 default MIME types, got %d", len(cfg.AllowedMIMETypes))
 	}
@@ -89,11 +86,6 @@ func TestLoadFromLookupErrors(t *testing.T) {
 		{"invalid log level", func(m map[string]string) { m["LOG_LEVEL"] = "verbose" }, "LOG_LEVEL"},
 		{"wildcard cors", func(m map[string]string) { m["CORS_ALLOWED_ORIGINS"] = "*" }, "CORS_ALLOWED_ORIGINS"},
 		{"invalid cors origin", func(m map[string]string) { m["CORS_ALLOWED_ORIGINS"] = "https://example.com/path" }, "CORS_ALLOWED_ORIGINS"},
-		{"samesite none without secure", func(m map[string]string) {
-			m["COOKIE_SAME_SITE"] = "none"
-			m["COOKIE_SECURE"] = "false"
-		}, "COOKIE_SAME_SITE"},
-		{"invalid samesite", func(m map[string]string) { m["COOKIE_SAME_SITE"] = "bogus" }, "COOKIE_SAME_SITE"},
 		{"invalid immich public url", func(m map[string]string) { m["IMMICH_PUBLIC_URL"] = "ftp://immich.local" }, "IMMICH_PUBLIC_URL"},
 	}
 

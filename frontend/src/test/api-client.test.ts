@@ -6,12 +6,17 @@ import {
   setCsrfToken,
   setUnauthorizedHandler,
 } from '../api/client';
-import { setSavedServerBaseUrl } from '../platform/auth-storage';
+import {
+  clearSessionToken,
+  saveSessionToken,
+  setSavedServerBaseUrl,
+} from '../platform/auth-storage';
 
 describe('api client', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     setCsrfToken(null);
     setUnauthorizedHandler(null);
+    await clearSessionToken();
     setSavedServerBaseUrl('');
     vi.stubEnv('VITE_API_BASE_URL', '');
     vi.restoreAllMocks();
@@ -23,7 +28,8 @@ describe('api client', () => {
     expect(buildApiUrl('/api/v1/photos')).toBe('https://pi.tailnet.ts.net/api/v1/photos');
   });
 
-  it('attaches X-CSRF-Token on state-changing requests', async () => {
+  it('attaches Bearer Authorization and X-CSRF-Token headers with credentials omitted', async () => {
+    await saveSessionToken('tok-xyz');
     setCsrfToken('csrf-abc');
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), {
@@ -38,8 +44,10 @@ describe('api client', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     const headers = init.headers as Headers;
+    expect(headers.get('Authorization')).toBe('Bearer tok-xyz');
     expect(headers.get('X-CSRF-Token')).toBe('csrf-abc');
-    expect(init.credentials).toBe('include');
+    expect(headers.get('X-Auth-Mode')).toBeNull();
+    expect(init.credentials).toBe('omit');
     expect(init.cache).toBe('no-store');
   });
 

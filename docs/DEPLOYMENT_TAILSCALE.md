@@ -40,8 +40,6 @@ In the Tailscale Admin Console (`DNS` tab):
 APP_ENV=production
 HOST=127.0.0.1
 PORT=8080
-COOKIE_SECURE=true
-COOKIE_SAME_SITE=lax
 TRUST_PROXY_HEADERS=true
 DATA_DIR=/var/lib/photo-vault
 
@@ -128,8 +126,6 @@ VITE_IMMICH_URL=https://<pi-hostname>.<tailnet-name>.ts.net:8443
 ### Backend `.env` requirements for Mode 2
 
 ```dotenv
-COOKIE_SECURE=true
-COOKIE_SAME_SITE=none
 CORS_ALLOWED_ORIGINS=https://your-site.pages.dev
 ```
 
@@ -141,7 +137,6 @@ CORS_ALLOWED_ORIGINS=https://your-site.pages.dev
 
 ### Browser limitations for Mode 2
 
-- **Third-party cookies:** Safari (ITP) and strict Chromium settings may block `SameSite=None` cookies across unrelated domains (`*.pages.dev` → `*.ts.net`). **Mode 1 (self-hosted same-origin)** avoids this completely.
 - **Private Network Access / Local Network Access:** Some Chromium versions prompt or restrict public-origin pages making requests to private/CGNAT (`100.64.0.0/10`) Tailscale IPs. Users must approve the prompt or use Mode 1.
 - **Tailscale requirement:** Every client device must have the official Tailscale app connected.
 
@@ -149,7 +144,7 @@ CORS_ALLOWED_ORIGINS=https://your-site.pages.dev
 
 ## Mode 3 — Native Apps (Capacitor Android & iOS)
 
-Native apps connect directly to the Raspberry Pi's Tailscale HTTPS hostname using **Bearer session auth** (explicit `X-Auth-Mode: bearer` opt-in) stored in OS secure storage (Android Keystore / iOS Keychain) — never `localStorage` — while keeping `X-CSRF-Token` enforced on all mutations.
+Native apps connect directly to the Raspberry Pi's Tailscale HTTPS hostname using **Bearer session auth** stored in OS secure storage (Android Keystore / iOS Keychain) — never `localStorage` — while keeping `X-CSRF-Token` enforced on all mutations.
 
 ### Configure backend CORS for native apps
 

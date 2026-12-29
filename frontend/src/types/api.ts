@@ -17,7 +17,7 @@ export interface SessionResponse {
   username: string;
   csrfToken: string;
   expiresAt: string;
-  /** Only returned when a native Capacitor client explicitly sends X-Auth-Mode: bearer. */
+  /** Returned by POST /api/v1/auth/login for Bearer authentication. */
   sessionToken?: string;
 }
 

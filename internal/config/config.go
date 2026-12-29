@@ -55,8 +55,6 @@ type Config struct {
 	AdminPasswordHash  string
 	SessionSecret      string
 	SessionTTL         time.Duration
-	CookieSecure       bool
-	CookieSameSite     string
 	CORSAllowedOrigins []string
 
 	PresignedURLTTL  time.Duration
@@ -111,8 +109,6 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("rclone_vfs_name", c.RcloneVFSName),
 		slog.String("admin_username", c.AdminUsername),
 		slog.Duration("session_ttl", c.SessionTTL),
-		slog.Bool("cookie_secure", c.CookieSecure),
-		slog.String("cookie_same_site", c.CookieSameSite),
 		slog.Int("cors_origin_count", len(c.CORSAllowedOrigins)),
 		slog.Duration("presigned_url_ttl", c.PresignedURLTTL),
 		slog.Int64("max_upload_size_mb", c.MaxUploadSizeMB),
@@ -277,8 +273,6 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		AdminPasswordHash: require("ADMIN_PASSWORD_HASH"),
 		SessionSecret:     require("SESSION_SECRET"),
 		SessionTTL:        parseDuration("SESSION_TTL", 24*time.Hour),
-		CookieSecure:      parseBool("COOKIE_SECURE", true),
-		CookieSameSite:    strings.ToLower(get("COOKIE_SAME_SITE", "lax")),
 
 		PresignedURLTTL:      parseDuration("PRESIGNED_URL_TTL", 10*time.Minute),
 		MaxUploadSizeMB:      parseInt64("MAX_UPLOAD_SIZE_MB", 100),
@@ -326,16 +320,6 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		errs = append(errs, err.Error())
 	}
 
-	switch cfg.CookieSameSite {
-	case "lax", "strict":
-	case "none":
-		if !cfg.CookieSecure {
-			errs = append(errs, "COOKIE_SAME_SITE=none requires COOKIE_SECURE=true")
-		}
-	default:
-		errs = append(errs, fmt.Sprintf("COOKIE_SAME_SITE must be one of lax, strict, none (got %q)", cfg.CookieSameSite))
-	}
-
 	if rawOrigins := get("CORS_ALLOWED_ORIGINS", ""); rawOrigins != "" {
 		var origins []string
 		for _, part := range strings.Split(rawOrigins, ",") {
@@ -344,7 +328,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 				continue
 			}
 			if o == "*" {
-				errs = append(errs, "CORS_ALLOWED_ORIGINS must not contain wildcard '*' when credentials are enabled")
+				errs = append(errs, "CORS_ALLOWED_ORIGINS must not contain wildcard '*'")
 				continue
 			}
 			if err := validateOrigin("CORS_ALLOWED_ORIGINS", o); err != nil {

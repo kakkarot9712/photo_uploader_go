@@ -161,7 +161,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 		Logger:             logger,
 		AuthSvc:            authSvc,
 		CORSAllowedOrigins: []string{"https://app.example.ts.net", "capacitor://localhost"},
-		Auth:               handler.NewAuthHandler(authSvc, auth.NewLoginRateLimiter(5, time.Minute), false, false, logger),
+		Auth:               handler.NewAuthHandler(authSvc, auth.NewLoginRateLimiter(5, time.Minute), false, logger),
 		Uploads:            handler.NewUploadHandler(uploadSvc, logger),
 		Photos:             handler.NewPhotoHandler(objStore, uploadSvc, worker, 10*time.Minute, logger),
 		Storage:            handler.NewStorageHandler(uploadSvc, logger),
@@ -206,7 +206,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// Login and capture cookie + CSRF token.
+	// Login returns Bearer sessionToken + CSRF token and must not set cookies.
 	loginBody := `{"username":"admin","password":"super-secret"}`
 	resp, err = http.Post(ts.URL+"/api/v1/auth/login", "application/json", strings.NewReader(loginBody))
 	if err != nil || resp.StatusCode != http.StatusOK {
@@ -220,17 +220,26 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = resp.Body.Close()
-	if loginResp.SessionToken != "" {
-		t.Fatalf("browser login must not expose sessionToken in JSON body")
+	if len(resp.Cookies()) != 0 {
+		t.Fatalf("login must not set cookies, got %+v", resp.Cookies())
 	}
-	cookies := resp.Cookies()
-	if len(cookies) == 0 || loginResp.CSRFToken == "" {
-		t.Fatalf("expected session cookie and CSRF token")
+	if loginResp.SessionToken == "" || loginResp.CSRFToken == "" {
+		t.Fatalf("expected sessionToken and CSRF token")
 	}
+	authHeader := "Bearer " + loginResp.SessionToken
+
+	// Legacy cookie auth must be ignored.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/photos", nil)
+	req.AddCookie(&http.Cookie{Name: "pv_session", Value: loginResp.SessionToken})
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when presenting only a cookie, got %d err=%v", resp.StatusCode, err)
+	}
+	_ = resp.Body.Close()
 
 	// State-changing request without CSRF token must be rejected with 403.
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/gallery/scan", nil)
-	req.AddCookie(cookies[0])
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/gallery/scan", nil)
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 without CSRF token, got %d err=%v", resp.StatusCode, err)
@@ -239,7 +248,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 
 	// Manual photo uploaded outside app is discoverable via /api/v1/photos.
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/photos", nil)
-	req.AddCookie(cookies[0])
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("list photos failed: %d err=%v", resp.StatusCode, err)
@@ -260,7 +269,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 
 	// Presigned download works.
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/photos/"+listResp.Photos[0].PhotoID+"/download", nil)
-	req.AddCookie(cookies[0])
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("download endpoint failed: %d err=%v", resp.StatusCode, err)
@@ -272,7 +281,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/uploads/batches", bytes.NewBufferString(createPayload))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
-	req.AddCookie(cookies[0])
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create batch failed: %d err=%v", resp.StatusCode, err)
@@ -282,7 +291,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	// Gallery scan endpoint with CSRF succeeds (202 Accepted).
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/gallery/scan", nil)
 	req.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
-	req.AddCookie(cookies[0])
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("gallery scan failed: %d err=%v", resp.StatusCode, err)
@@ -291,7 +300,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 
 	// Meta endpoint returns non-secret policy limits and version.
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/meta", nil)
-	req.AddCookie(cookies[0])
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("meta failed: %d err=%v", resp.StatusCode, err)
@@ -311,7 +320,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 
 	// Storage usage includes pendingUploadCount.
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/storage/usage", nil)
-	req.AddCookie(cookies[0])
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("storage usage failed: %d err=%v", resp.StatusCode, err)
@@ -329,7 +338,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 
 	// Photo search query filters results.
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/photos?q=exist", nil)
-	req.AddCookie(cookies[0])
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("search photos failed: %d err=%v", resp.StatusCode, err)
@@ -351,7 +360,7 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/uploads/batches", bytes.NewBufferString(`{"files":[{"filename":"retry.jpg","contentType":"image/jpeg","size":16}]}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
-	req.AddCookie(cookies[0])
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create batch for refresh failed: %d err=%v", resp.StatusCode, err)
@@ -369,19 +378,22 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/uploads/batches/"+created.BatchID+"/refresh", bytes.NewBufferString(`{"uploadIds":["`+created.Files[0].UploadID+`"]}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
-	req.AddCookie(cookies[0])
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("refresh batch failed: %d err=%v", resp.StatusCode, err)
 	}
 	_ = resp.Body.Close()
 
-	// CORS preflight allows configured origin and rejects unknown origin.
+	// CORS preflight allows configured origin without credentials header and rejects unknown origin.
 	req, _ = http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/photos", nil)
 	req.Header.Set("Origin", "https://app.example.ts.net")
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusNoContent || resp.Header.Get("Access-Control-Allow-Origin") != "https://app.example.ts.net" {
 		t.Fatalf("expected allowed CORS preflight, got status=%d header=%q err=%v", resp.StatusCode, resp.Header.Get("Access-Control-Allow-Origin"), err)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Credentials"); got != "" {
+		t.Fatalf("expected no Access-Control-Allow-Credentials header, got %q", got)
 	}
 	_ = resp.Body.Close()
 
@@ -393,48 +405,24 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// Native bearer login opt-in returns sessionToken and still requires CSRF for mutations.
-	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/login", strings.NewReader(loginBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Auth-Mode", "bearer")
+	// Logout revokes the Bearer token immediately and does not emit cookies.
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/logout", nil)
+	req.Header.Set("Authorization", authHeader)
+	req.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("bearer login failed: %d err=%v", resp.StatusCode, err)
+		t.Fatalf("logout failed: %d err=%v", resp.StatusCode, err)
 	}
-	var bearerResp struct {
-		SessionToken string `json:"sessionToken"`
-		CSRFToken    string `json:"csrfToken"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&bearerResp); err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if bearerResp.SessionToken == "" || bearerResp.CSRFToken == "" {
-		t.Fatalf("expected sessionToken and csrfToken for native bearer login")
-	}
-
-	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/meta", nil)
-	req.Header.Set("Authorization", "Bearer "+bearerResp.SessionToken)
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("bearer authenticated GET failed: %d err=%v", resp.StatusCode, err)
+	if len(resp.Cookies()) != 0 {
+		t.Fatalf("logout must not set cookies, got %+v", resp.Cookies())
 	}
 	_ = resp.Body.Close()
 
-	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/gallery/scan", nil)
-	req.Header.Set("Authorization", "Bearer "+bearerResp.SessionToken)
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/auth/session", nil)
+	req.Header.Set("Authorization", authHeader)
 	resp, err = http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("expected CSRF rejection even on bearer auth, got %d err=%v", resp.StatusCode, err)
-	}
-	_ = resp.Body.Close()
-
-	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/gallery/scan", nil)
-	req.Header.Set("Authorization", "Bearer "+bearerResp.SessionToken)
-	req.Header.Set(middleware.CSRFHeaderName, bearerResp.CSRFToken)
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("expected bearer + CSRF mutation to succeed, got %d err=%v", resp.StatusCode, err)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d err=%v", resp.StatusCode, err)
 	}
 	_ = resp.Body.Close()
 

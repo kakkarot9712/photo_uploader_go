@@ -114,12 +114,8 @@ func MaxBodySize(limit int64) func(http.Handler) http.Handler {
 	}
 }
 
-// ExtractSessionToken reads the opaque session token from either the HttpOnly cookie
-// or an Authorization: Bearer header (used by native Capacitor clients).
+// ExtractSessionToken reads the opaque session token from the Authorization: Bearer header.
 func ExtractSessionToken(r *http.Request) string {
-	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil && cookie.Value != "" {
-		return cookie.Value
-	}
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(authz) > 7 && strings.EqualFold(authz[:7], "bearer ") {
 		token := strings.TrimSpace(authz[7:])
@@ -130,7 +126,7 @@ func ExtractSessionToken(r *http.Request) string {
 	return ""
 }
 
-// CORS applies an explicit origin allowlist with credential support.
+// CORS applies an explicit origin allowlist for cross-origin Bearer API clients.
 // If allowedOrigins is empty, no CORS headers are added (same-origin default).
 func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 	allowed := make(map[string]struct{}, len(allowedOrigins))
@@ -151,9 +147,8 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 				if _, ok := allowed[origin]; ok {
 					h := w.Header()
 					h.Set("Access-Control-Allow-Origin", origin)
-					h.Set("Access-Control-Allow-Credentials", "true")
 					h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-					h.Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, Authorization, X-Auth-Mode")
+					h.Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, Authorization")
 					h.Set("Access-Control-Max-Age", "3600")
 					if r.Method == http.MethodOptions {
 						w.WriteHeader(http.StatusNoContent)
@@ -169,7 +164,7 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 	}
 }
 
-// RequireAuth validates the session cookie or Bearer token and, for state-changing HTTP methods,
+// RequireAuth validates the Bearer session token and, for state-changing HTTP methods,
 // requires a matching X-CSRF-Token header.
 func RequireAuth(authSvc *auth.Service) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {

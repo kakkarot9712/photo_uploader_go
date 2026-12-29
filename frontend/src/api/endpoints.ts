@@ -31,7 +31,6 @@ export const api = {
       body,
       skipAuthCallback: true,
       skipCsrf: true,
-      authModeHeader: true,
     }),
   session: () =>
     apiRequest<SessionResponse>('/api/v1/auth/session', {

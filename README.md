@@ -94,8 +94,6 @@ go run ./cmd/server hash-password
 
 Both **Argon2id** (`$argon2id$...`) and **bcrypt** (`$2a$`/`$2b$`/`$2y$`) hashes are accepted in `ADMIN_PASSWORD_HASH`.
 
-> **Local HTTP development:** Set `COOKIE_SECURE=false` in `.env` when accessing the API over plain `http://localhost:8080`. Keep `COOKIE_SECURE=true` behind HTTPS in production.
-
 ### Optional variables
 
 | Variable | Default | Notes |
@@ -136,9 +134,11 @@ All authenticated state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) req
 
 ### Authentication
 
-- `POST /api/v1/auth/login` — Body: `{"username":"admin","password":"..."}`. Sets `pv_session` HttpOnly cookie and returns `{"authenticated":true,"username":"admin","csrfToken":"...","expiresAt":"..."}`. Rate-limited to 5 failures / 15m per IP.
+All authenticated endpoints use `Authorization: Bearer <sessionToken>`. No cookies are set or accepted.
+
+- `POST /api/v1/auth/login` — Body: `{"username":"admin","password":"..."}`. Returns `{"authenticated":true,"username":"admin","csrfToken":"...","sessionToken":"...","expiresAt":"..."}`. Rate-limited to 5 failures / 15m per IP.
 - `GET /api/v1/auth/session` — Returns active session metadata and CSRF token.
-- `POST /api/v1/auth/logout` — Requires session + `X-CSRF-Token`. Revokes session immediately and clears cookie.
+- `POST /api/v1/auth/logout` — Requires Bearer token + `X-CSRF-Token`. Revokes session immediately.
 
 ### Upload Management
 
@@ -179,7 +179,7 @@ sudo cp bin/photo-vault-linux-arm64 /opt/photo-vault/photo-vault
 sudo chmod 755 /opt/photo-vault/photo-vault
 sudo chown -R photovault:photovault /var/lib/photo-vault
 sudo cp deployments/photo-vault.service /etc/systemd/system/photo-vault.service
-# Create /etc/photo-vault/photo-vault.env with DATA_DIR=/var/lib/photo-vault and COOKIE_SECURE=true
+# Create /etc/photo-vault/photo-vault.env with DATA_DIR=/var/lib/photo-vault
 sudo chmod 600 /etc/photo-vault/photo-vault.env
 sudo systemctl daemon-reload
 sudo systemctl enable --now photo-vault

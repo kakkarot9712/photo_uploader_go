@@ -183,8 +183,7 @@ func runServer() error {
 		}
 	}()
 
-	authHandler := handler.NewAuthHandler(authSvc, loginLimiter, cfg.CookieSecure, cfg.TrustProxyHeaders, logger)
-	authHandler.SetCookieSameSite(cfg.CookieSameSite)
+	authHandler := handler.NewAuthHandler(authSvc, loginLimiter, cfg.TrustProxyHeaders, logger)
 
 	httpHandler := server.NewHandler(server.Dependencies{
 		Logger:             logger,
