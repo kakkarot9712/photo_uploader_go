@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Expand,
@@ -18,6 +18,8 @@ import { subscribeBackButton } from '../platform/lifecycle';
 import { formatBytes } from '../utils/format';
 
 const PAGE_SIZE = 60;
+const GRID_THUMB_SIZE = 256;
+const LIGHTBOX_PREVIEW_SIZE = 1280;
 
 interface DeviceGalleryPickerProps {
   open: boolean;
@@ -26,7 +28,7 @@ interface DeviceGalleryPickerProps {
   onAddFiles: (files: File[]) => void;
 }
 
-function LazyGalleryThumb({
+const LazyGalleryThumb = memo(function LazyGalleryThumb({
   photo,
   selectedOrder,
   onToggle,
@@ -38,17 +40,22 @@ function LazyGalleryThumb({
   onPreview: (photo: DevicePhoto) => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+  const [thumbUrl, setThumbUrl] = useState<string | null>(photo.thumbUrl ?? null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    if (photo.thumbUrl) {
+      setThumbUrl(photo.thumbUrl);
+      return;
+    }
     let active = true;
+    let dwellTimer: ReturnType<typeof setTimeout> | null = null;
     const node = containerRef.current;
     if (!node) return;
 
     const load = () => {
       deviceGallery
-        .getThumbnailUrl(photo.id, 320)
+        .getThumbnailUrl(photo.id, GRID_THUMB_SIZE)
         .then((url) => {
           if (active) setThumbUrl(url);
         })
@@ -66,26 +73,42 @@ function LazyGalleryThumb({
 
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          observer.disconnect();
-          load();
+        const visible = entries.some((e) => e.isIntersecting);
+        if (visible) {
+          // Small dwell avoids decoding tiles the user flicks rapidly past.
+          if (!dwellTimer) {
+            dwellTimer = setTimeout(() => {
+              dwellTimer = null;
+              observer.disconnect();
+              load();
+            }, 40);
+          }
+        } else if (dwellTimer) {
+          clearTimeout(dwellTimer);
+          dwellTimer = null;
         }
       },
-      { rootMargin: '250px' },
+      { rootMargin: '180px' },
     );
     observer.observe(node);
 
     return () => {
       active = false;
+      if (dwellTimer) clearTimeout(dwellTimer);
       observer.disconnect();
     };
-  }, [photo.id]);
+  }, [photo.id, photo.thumbUrl]);
 
   const isSelected = selectedOrder !== null;
 
   return (
     <div
       ref={containerRef}
+      style={{
+        contentVisibility: 'auto',
+        containIntrinsicSize: '1px 128px',
+        contain: 'layout style paint',
+      }}
       className={`relative aspect-square overflow-hidden bg-slate-200 dark:bg-slate-800 ${
         isSelected ? 'ring-2 ring-inset ring-sky-500' : ''
       }`}
@@ -102,8 +125,9 @@ function LazyGalleryThumb({
             src={thumbUrl}
             alt={photo.name}
             decoding="async"
+            loading="lazy"
             onError={() => setFailed(true)}
-            className={`h-full w-full object-cover transition-transform duration-150 ${
+            className={`h-full w-full object-cover transition-transform duration-100 ${
               isSelected ? 'scale-90 rounded-md' : 'scale-100'
             }`}
           />
@@ -116,7 +140,7 @@ function LazyGalleryThumb({
 
       {/* Selection indicator */}
       <span
-        className={`pointer-events-none absolute top-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full border text-[11px] font-bold shadow-xs transition-colors ${
+        className={`pointer-events-none absolute top-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full border text-[11px] font-bold shadow-xs ${
           isSelected
             ? 'border-sky-500 bg-sky-500 text-white'
             : 'border-white/90 bg-slate-900/40 text-transparent'
@@ -133,13 +157,13 @@ function LazyGalleryThumb({
           e.stopPropagation();
           onPreview(photo);
         }}
-        className="absolute right-1.5 bottom-1.5 flex h-7 w-7 items-center justify-center rounded-full bg-slate-900/60 text-white backdrop-blur transition-colors hover:bg-slate-900/85"
+        className="absolute right-1.5 bottom-1.5 flex h-7 w-7 items-center justify-center rounded-full bg-slate-900/60 text-white"
       >
         <Expand className="h-3.5 w-3.5" aria-hidden="true" />
       </button>
     </div>
   );
-}
+});
 
 export function DeviceGalleryPicker({
   open,
@@ -159,7 +183,9 @@ export function DeviceGalleryPicker({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectedSizes, setSelectedSizes] = useState<Record<string, number>>({});
   const [previewPhoto, setPreviewPhoto] = useState<DevicePhoto | null>(null);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const photosByIdRef = useRef<Map<string, DevicePhoto>>(new Map());
 
   const loadAlbums = useCallback(async () => {
     try {
@@ -181,8 +207,13 @@ export function DeviceGalleryPicker({
           bucketId: bucketId || undefined,
           limit: PAGE_SIZE,
           offset,
+          thumbSize: GRID_THUMB_SIZE,
         });
-        setPhotos((prev) => (append ? [...prev, ...res.photos] : res.photos));
+        setPhotos((prev) => {
+          const next = append ? [...prev, ...res.photos] : res.photos;
+          photosByIdRef.current = new Map(next.map((p) => [p.id, p]));
+          return next;
+        });
         setHasMore(res.hasMore);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Unable to load device photos.');
@@ -265,8 +296,29 @@ export function DeviceGalleryPicker({
     void loadPhotosPage(bucketId, 0, false);
   };
 
-  const togglePhoto = (id: string) => {
-    const photo = photos.find((p) => p.id === id);
+  useEffect(() => {
+    if (!previewPhoto) {
+      setLightboxUrl(null);
+      return;
+    }
+    let active = true;
+    // Show fast cached/scaled preview immediately; original bytes are still uploaded unmodified.
+    setLightboxUrl(previewPhoto.thumbUrl ?? null);
+    deviceGallery
+      .getThumbnailUrl(previewPhoto.id, LIGHTBOX_PREVIEW_SIZE)
+      .then((url) => {
+        if (active) setLightboxUrl(url);
+      })
+      .catch(() => {
+        if (active) setLightboxUrl(previewPhoto.previewUrl);
+      });
+    return () => {
+      active = false;
+    };
+  }, [previewPhoto]);
+
+  const togglePhoto = useCallback((id: string) => {
+    const photo = photosByIdRef.current.get(id);
     setSelectedIds((prev) => {
       if (prev.includes(id)) {
         setSelectedSizes((sizes) => {
@@ -281,7 +333,11 @@ export function DeviceGalleryPicker({
       }
       return [...prev, id];
     });
-  };
+  }, []);
+
+  const handleOpenPreview = useCallback((photo: DevicePhoto) => {
+    setPreviewPhoto(photo);
+  }, []);
 
   const selectedOrderMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -450,7 +506,7 @@ export function DeviceGalleryPicker({
                   photo={photo}
                   selectedOrder={selectedOrderMap.get(photo.id) ?? null}
                   onToggle={togglePhoto}
-                  onPreview={setPreviewPhoto}
+                  onPreview={handleOpenPreview}
                 />
               ))}
             </div>
@@ -536,7 +592,7 @@ export function DeviceGalleryPicker({
           </div>
           <div className="flex flex-1 items-center justify-center overflow-hidden p-4">
             <img
-              src={previewPhoto.previewUrl}
+              src={lightboxUrl ?? previewPhoto.previewUrl}
               alt={previewPhoto.name}
               className="max-h-full max-w-full object-contain"
             />

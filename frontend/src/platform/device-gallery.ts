@@ -25,6 +25,8 @@ export interface DevicePhoto {
   bucketId: string;
   bucketName: string;
   previewUrl: string;
+  /** Present immediately when the cached grid thumbnail already exists on disk. */
+  thumbUrl?: string;
 }
 
 export interface PreparedOriginal {
@@ -45,6 +47,7 @@ interface DeviceGalleryPlugin {
     bucketId?: string;
     limit?: number;
     offset?: number;
+    thumbSize?: number;
   }): Promise<{ photos: DevicePhoto[]; hasMore: boolean }>;
   getThumbnail(options: { id: string; size?: number }): Promise<{ url: string }>;
   prepareOriginals(options: { ids: string[] }): Promise<{ files: PreparedOriginal[] }>;
@@ -62,9 +65,9 @@ export const deviceGallery = {
   checkPermission: () => nativePlugin.checkMediaPermission(),
   requestPermission: () => nativePlugin.requestMediaPermission(),
   getAlbums: () => nativePlugin.getAlbums(),
-  listPhotos: (options: { bucketId?: string; limit?: number; offset?: number }) =>
+  listPhotos: (options: { bucketId?: string; limit?: number; offset?: number; thumbSize?: number }) =>
     nativePlugin.listPhotos(options),
-  async getThumbnailUrl(id: string, size = 320): Promise<string> {
+  async getThumbnailUrl(id: string, size = 256): Promise<string> {
     const key = `${id}:${size}`;
     const cached = thumbCache.get(key);
     if (cached) return cached;

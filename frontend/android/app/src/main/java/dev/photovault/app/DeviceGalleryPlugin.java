@@ -30,8 +30,12 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 @CapacitorPlugin(
     name = "DeviceGallery",
@@ -70,20 +74,39 @@ public class DeviceGalleryPlugin extends Plugin {
 
     private static final String THUMB_DIR = "pv_thumbs";
     private static final String SELECTED_DIR = "pv_selected";
+    private static final int DEFAULT_GRID_THUMB_SIZE = 256;
+    private static final int DEFAULT_PREVIEW_SIZE = 1280;
     private static final long MAX_SELECTED_AGE_MS = 24L * 60L * 60L * 1000L;
+    private static final long ALBUM_CACHE_TTL_MS = 30_000L;
 
-    private final ExecutorService executor = Executors.newFixedThreadPool(4);
+    // Dedicated query executor so thumbnail floods never block album/list/original queries.
+    private final ExecutorService queryExecutor = Executors.newFixedThreadPool(2);
+    // LIFO deque ensures the most recently scrolled-into-view thumbnails always decode first.
+    private final LifoBlockingDeque<Runnable> thumbQueue = new LifoBlockingDeque<>(256);
+    private final ThreadPoolExecutor thumbExecutor = new ThreadPoolExecutor(
+        Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)),
+        Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)),
+        30L,
+        TimeUnit.SECONDS,
+        thumbQueue,
+        new ThreadPoolExecutor.DiscardOldestPolicy()
+    );
+    private final ConcurrentHashMap<String, Object> thumbLocks = new ConcurrentHashMap<>();
+
+    private volatile JSObject cachedAlbumsResponse;
+    private volatile long cachedAlbumsAtMs = 0L;
 
     @Override
     public void load() {
         super.load();
-        executor.execute(this::cleanupOldSelectedFiles);
+        queryExecutor.execute(this::cleanupOldSelectedFiles);
     }
 
     @Override
     protected void handleOnDestroy() {
         super.handleOnDestroy();
-        executor.shutdownNow();
+        thumbExecutor.shutdownNow();
+        queryExecutor.shutdownNow();
     }
 
     @PluginMethod
@@ -123,7 +146,13 @@ public class DeviceGalleryPlugin extends Plugin {
             call.reject("Media permission denied", "permission_denied");
             return;
         }
-        executor.execute(() -> {
+        final boolean forceRefresh = Boolean.TRUE.equals(call.getBoolean("refresh", false));
+        JSObject cached = cachedAlbumsResponse;
+        if (!forceRefresh && cached != null && (System.currentTimeMillis() - cachedAlbumsAtMs) < ALBUM_CACHE_TTL_MS) {
+            call.resolve(cached);
+            return;
+        }
+        queryExecutor.execute(() -> {
             try {
                 ContentResolver resolver = getContext().getContentResolver();
                 String[] projection = new String[] {
@@ -181,6 +210,8 @@ public class DeviceGalleryPlugin extends Plugin {
                 JSObject res = new JSObject();
                 res.put("totalCount", total);
                 res.put("albums", list);
+                cachedAlbumsResponse = res;
+                cachedAlbumsAtMs = System.currentTimeMillis();
                 call.resolve(res);
             } catch (Exception e) {
                 call.reject("Failed to load albums: " + e.getMessage(), e);
@@ -197,9 +228,11 @@ public class DeviceGalleryPlugin extends Plugin {
         final String bucketId = call.getString("bucketId");
         final int limit = Math.max(1, Math.min(call.getInt("limit", 60), 200));
         final int offset = Math.max(0, call.getInt("offset", 0));
+        final int thumbSize = Math.max(120, Math.min(call.getInt("thumbSize", DEFAULT_GRID_THUMB_SIZE), 512));
 
-        executor.execute(() -> {
+        queryExecutor.execute(() -> {
             try {
+                File thumbDir = new File(getContext().getCacheDir(), THUMB_DIR);
                 ContentResolver resolver = getContext().getContentResolver();
                 String[] projection = new String[] {
                     MediaStore.Images.Media._ID,
@@ -316,6 +349,10 @@ public class DeviceGalleryPlugin extends Plugin {
                             item.put("bucketId", bId != null ? bId : "");
                             item.put("bucketName", bName != null ? bName : "");
                             item.put("previewUrl", toCapacitorContentUrl(contentUri));
+                            File cachedThumb = new File(thumbDir, id + "_" + thumbSize + ".jpg");
+                            if (cachedThumb.exists() && cachedThumb.length() > 0) {
+                                item.put("thumbUrl", toCapacitorFileUrl(cachedThumb));
+                            }
                             photos.put(item);
                             count++;
                         }
@@ -339,7 +376,7 @@ public class DeviceGalleryPlugin extends Plugin {
     @PluginMethod
     public void getThumbnail(PluginCall call) {
         final String idStr = call.getString("id");
-        final int sizePx = Math.max(120, Math.min(call.getInt("size", 320), 640));
+        final int sizePx = Math.max(120, Math.min(call.getInt("size", DEFAULT_GRID_THUMB_SIZE), DEFAULT_PREVIEW_SIZE));
         if (idStr == null || idStr.isEmpty()) {
             call.reject("id is required");
             return;
@@ -352,24 +389,47 @@ public class DeviceGalleryPlugin extends Plugin {
             return;
         }
 
-        executor.execute(() -> {
+        // Fast-path: return cached thumbnail immediately without queuing onto thumbExecutor.
+        File dir = new File(getContext().getCacheDir(), THUMB_DIR);
+        File thumbFile = new File(dir, id + "_" + sizePx + ".jpg");
+        if (thumbFile.exists() && thumbFile.length() > 0) {
+            JSObject res = new JSObject();
+            res.put("url", toCapacitorFileUrl(thumbFile));
+            call.resolve(res);
+            return;
+        }
+
+        final String lockKey = id + "_" + sizePx;
+        final int quality = sizePx >= 800 ? 82 : 70;
+
+        thumbExecutor.execute(() -> {
+            Object lock = thumbLocks.computeIfAbsent(lockKey, k -> new Object());
             try {
-                File dir = new File(getContext().getCacheDir(), THUMB_DIR);
-                if (!dir.exists() && !dir.mkdirs()) {
-                    call.reject("Unable to create thumbnail cache directory");
-                    return;
-                }
-                File thumbFile = new File(dir, id + "_" + sizePx + ".jpg");
-                if (!thumbFile.exists() || thumbFile.length() == 0) {
-                    Bitmap bitmap = loadThumbnailBitmap(id, sizePx);
-                    if (bitmap == null) {
-                        call.reject("Unable to generate thumbnail", "thumbnail_unavailable");
+                synchronized (lock) {
+                    if (!dir.exists() && !dir.mkdirs()) {
+                        call.reject("Unable to create thumbnail cache directory");
                         return;
                     }
-                    try (FileOutputStream fos = new FileOutputStream(thumbFile)) {
-                        bitmap.compress(Bitmap.CompressFormat.JPEG, 78, fos);
-                    } finally {
-                        bitmap.recycle();
+                    if (!thumbFile.exists() || thumbFile.length() == 0) {
+                        Bitmap bitmap = loadThumbnailBitmap(id, sizePx);
+                        if (bitmap == null) {
+                            call.reject("Unable to generate thumbnail", "thumbnail_unavailable");
+                            return;
+                        }
+                        File tmpFile = new File(dir, lockKey + ".tmp");
+                        try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, fos);
+                        } finally {
+                            bitmap.recycle();
+                        }
+                        if (!tmpFile.renameTo(thumbFile)) {
+                            //noinspection ResultOfMethodCallIgnored
+                            tmpFile.delete();
+                            if (!thumbFile.exists() || thumbFile.length() == 0) {
+                                call.reject("Unable to write thumbnail cache");
+                                return;
+                            }
+                        }
                     }
                 }
 
@@ -378,6 +438,8 @@ public class DeviceGalleryPlugin extends Plugin {
                 call.resolve(res);
             } catch (Exception e) {
                 call.reject("Thumbnail error: " + e.getMessage(), e);
+            } finally {
+                thumbLocks.remove(lockKey, lock);
             }
         });
     }
@@ -402,7 +464,7 @@ public class DeviceGalleryPlugin extends Plugin {
             return;
         }
 
-        executor.execute(() -> {
+        queryExecutor.execute(() -> {
             try {
                 ContentResolver resolver = getContext().getContentResolver();
                 File dir = new File(getContext().getCacheDir(), SELECTED_DIR);
@@ -594,6 +656,22 @@ public class DeviceGalleryPlugin extends Plugin {
                     f.delete();
                 }
             }
+        }
+    }
+
+    private static final class LifoBlockingDeque<E> extends LinkedBlockingDeque<E> {
+        LifoBlockingDeque(int capacity) {
+            super(capacity);
+        }
+
+        @Override
+        public boolean offer(E e) {
+            return super.offerFirst(e);
+        }
+
+        @Override
+        public E remove() {
+            return super.removeLast();
         }
     }
 
