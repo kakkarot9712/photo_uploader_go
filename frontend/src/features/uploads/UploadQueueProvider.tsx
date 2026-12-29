@@ -42,6 +42,8 @@ export interface UploadQueueItem {
   id: string;
   file: File;
   folder?: string;
+  /** Relative subfolder derived from a directory upload/drop (excluding destination prefix). */
+  relativeFolder?: string;
   contentType: string;
   size: number;
   state: QueueItemState;
@@ -75,6 +77,7 @@ interface UploadQueueContextValue {
     meta?: AppMetaResponse | null,
     targetFolder?: string,
   ) => void;
+  applyTargetFolderToQueued: (targetFolder: string) => void;
   startUploads: (concurrency: number, meta?: AppMetaResponse | null) => Promise<void>;
   cancelItem: (id: string) => void;
   cancelAll: () => void;
@@ -141,6 +144,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
           id: makeLocalId(),
           file,
           folder: resolvedFolder || undefined,
+          relativeFolder: relNorm.error ? undefined : relNorm.value || undefined,
           contentType: validation.contentType,
           size: file.size,
           state: error ? 'failed' : 'queued',
@@ -159,6 +163,27 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       }
     },
     [showToast, updateItems],
+  );
+
+  const applyTargetFolderToQueued = useCallback(
+    (targetFolder: string) => {
+      const baseNorm = normalizeFolderPrefix(targetFolder);
+      if (baseNorm.error) {
+        return;
+      }
+      updateItems((prev) => {
+        let changed = false;
+        const next = prev.map((it) => {
+          if (it.state !== 'queued') return it;
+          const resolved = joinFolderPrefixes(baseNorm.value, it.relativeFolder) || undefined;
+          if (it.folder === resolved) return it;
+          changed = true;
+          return { ...it, folder: resolved };
+        });
+        return changed ? next : prev;
+      });
+    },
+    [updateItems],
   );
 
   const uploadSingleWithRefresh = useCallback(
@@ -600,6 +625,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       isRunning,
       ...stats,
       enqueueFiles,
+      applyTargetFolderToQueued,
       startUploads,
       cancelItem,
       cancelAll,
@@ -614,6 +640,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       isRunning,
       stats,
       enqueueFiles,
+      applyTargetFolderToQueued,
       startUploads,
       cancelItem,
       cancelAll,

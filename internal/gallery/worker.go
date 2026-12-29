@@ -3,11 +3,25 @@ package gallery
 import (
 	"context"
 	"log/slog"
+	"path"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
 	"photo-vault/internal/store"
 )
+
+var defaultDateFolderRe = regexp.MustCompile(`^\d{4}/\d{2}$`)
+
+// AlbumSyncer is optionally implemented by ImmichController backends that can
+// mirror R2 folder prefixes into Immich albums via Immich's REST API.
+type AlbumSyncer interface {
+	ListAlbums(ctx context.Context) ([]ImmichAlbum, error)
+	CreateAlbum(ctx context.Context, name string) (*ImmichAlbum, error)
+	AddAssetsToAlbum(ctx context.Context, albumID string, assetIDs []string) error
+	FindAssetIDByObjectKey(ctx context.Context, objectKey string) (string, error)
+}
 
 // RcloneController defines the rclone operations needed by the sync worker.
 type RcloneController interface {
@@ -37,14 +51,16 @@ type StatusSnapshot struct {
 
 // Worker debounces, coalesces, persists, and retries gallery refresh requests.
 type Worker struct {
-	store     *store.Store
-	rclone    RcloneController
-	immich    ImmichController
-	logger    *slog.Logger
-	debounce  time.Duration
-	baseRetry time.Duration
-	maxRetry  time.Duration
-	now       func() time.Time
+	store           *store.Store
+	rclone          RcloneController
+	immich          ImmichController
+	logger          *slog.Logger
+	debounce        time.Duration
+	baseRetry       time.Duration
+	maxRetry        time.Duration
+	r2Prefix        string
+	albumSyncDelays []time.Duration
+	now             func() time.Time
 
 	mu             sync.Mutex
 	state          store.GallerySyncState
@@ -53,6 +69,7 @@ type Worker struct {
 	stopOnce       sync.Once
 	stopCh         chan struct{}
 	doneCh         chan struct{}
+	albumWG        sync.WaitGroup
 	started        bool
 }
 
@@ -65,18 +82,37 @@ func NewWorker(
 	debounce time.Duration,
 ) *Worker {
 	return &Worker{
-		store:     st,
-		rclone:    rclone,
-		immich:    immich,
-		logger:    logger,
-		debounce:  debounce,
-		baseRetry: 5 * time.Second,
-		maxRetry:  15 * time.Minute,
-		now:       func() time.Time { return time.Now().UTC() },
-		wakeCh:    make(chan struct{}, 1),
-		stopCh:    make(chan struct{}),
-		doneCh:    make(chan struct{}),
+		store:           st,
+		rclone:          rclone,
+		immich:          immich,
+		logger:          logger,
+		debounce:        debounce,
+		baseRetry:       5 * time.Second,
+		maxRetry:        15 * time.Minute,
+		albumSyncDelays: []time.Duration{0, 10 * time.Second, 20 * time.Second, 40 * time.Second, 60 * time.Second},
+		now:             func() time.Time { return time.Now().UTC() },
+		wakeCh:          make(chan struct{}, 1),
+		stopCh:          make(chan struct{}),
+		doneCh:          make(chan struct{}),
 	}
+}
+
+// SetR2Prefix configures the bucket prefix stripped when deriving Immich album names from object keys.
+func (w *Worker) SetR2Prefix(prefix string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	p := strings.Trim(strings.TrimSpace(prefix), "/")
+	if p != "" {
+		p += "/"
+	}
+	w.r2Prefix = p
+}
+
+// SetAlbumSyncDelays overrides retry delays used while waiting for Immich to index newly scanned assets.
+func (w *Worker) SetAlbumSyncDelays(delays []time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.albumSyncDelays = append([]time.Duration(nil), delays...)
 }
 
 // SetRetryBounds overrides backoff bounds (used in tests).
@@ -122,6 +158,15 @@ func (w *Worker) Stop(ctx context.Context) {
 	}
 	select {
 	case <-w.doneCh:
+	case <-ctx.Done():
+	}
+	albumDone := make(chan struct{})
+	go func() {
+		w.albumWG.Wait()
+		close(albumDone)
+	}()
+	select {
+	case <-albumDone:
 	case <-ctx.Done():
 	}
 }
@@ -448,7 +493,174 @@ func (w *Worker) executeSync(ctx context.Context, reason string, paths []string)
 		slog.Duration("stage_duration", w.now().Sub(stageStart)),
 		slog.Duration("total_duration", w.now().Sub(syncStart)),
 	)
+
+	// Best-effort non-fatal mirroring of R2 custom folders into Immich albums.
+	if reason != "delete" && reason != "manual" && len(paths) > 0 {
+		w.scheduleAlbumSync(ctx, paths)
+	}
 	return nil
+}
+
+func (w *Worker) scheduleAlbumSync(ctx context.Context, paths []string) {
+	syncer, ok := w.immich.(AlbumSyncer)
+	if !ok {
+		return
+	}
+	w.mu.Lock()
+	prefix := w.r2Prefix
+	delays := append([]time.Duration(nil), w.albumSyncDelays...)
+	w.mu.Unlock()
+
+	grouped := groupKeysByAlbum(prefix, paths)
+	if len(grouped) == 0 {
+		return
+	}
+
+	w.albumWG.Add(1)
+	go func() {
+		defer w.albumWG.Done()
+		w.syncAlbumsWithRetries(ctx, syncer, grouped, delays)
+	}()
+}
+
+func (w *Worker) syncAlbumsWithRetries(
+	ctx context.Context,
+	syncer AlbumSyncer,
+	grouped map[string][]string,
+	delays []time.Duration,
+) {
+	if len(delays) == 0 {
+		delays = []time.Duration{0}
+	}
+	pending := make(map[string][]string, len(grouped))
+	for album, keys := range grouped {
+		pending[album] = append([]string(nil), keys...)
+	}
+	albumIDs := make(map[string]string, len(grouped))
+	albumsListed := false
+
+	for attempt, delay := range delays {
+		if len(pending) == 0 {
+			return
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-w.stopCh:
+				timer.Stop()
+				return
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+
+		if !albumsListed {
+			existing, err := syncer.ListAlbums(ctx)
+			if err != nil {
+				w.logger.Warn("immich album sync warning: failed to list albums",
+					slog.Int("attempt", attempt+1),
+					slog.String("error", err.Error()),
+				)
+				continue
+			}
+			for _, a := range existing {
+				if a.AlbumName != "" && a.ID != "" {
+					albumIDs[a.AlbumName] = a.ID
+				}
+			}
+			albumsListed = true
+		}
+
+		for albumName, keys := range pending {
+			var foundIDs []string
+			var stillMissing []string
+			for _, key := range keys {
+				assetID, err := syncer.FindAssetIDByObjectKey(ctx, key)
+				if err != nil {
+					w.logger.Warn("immich album sync warning: asset lookup failed",
+						slog.String("album", albumName),
+						slog.String("error", err.Error()),
+					)
+					stillMissing = append(stillMissing, key)
+					continue
+				}
+				if assetID == "" {
+					stillMissing = append(stillMissing, key)
+					continue
+				}
+				foundIDs = append(foundIDs, assetID)
+			}
+
+			if len(foundIDs) > 0 {
+				albumID := albumIDs[albumName]
+				if albumID == "" {
+					created, err := syncer.CreateAlbum(ctx, albumName)
+					if err != nil {
+						w.logger.Warn("immich album sync warning: failed to create album",
+							slog.String("album", albumName),
+							slog.String("error", err.Error()),
+						)
+						pending[albumName] = keys
+						continue
+					}
+					albumID = created.ID
+					albumIDs[albumName] = albumID
+				}
+				if err := syncer.AddAssetsToAlbum(ctx, albumID, foundIDs); err != nil {
+					w.logger.Warn("immich album sync warning: failed to add assets to album",
+						slog.String("album", albumName),
+						slog.Int("asset_count", len(foundIDs)),
+						slog.String("error", err.Error()),
+					)
+					pending[albumName] = keys
+					continue
+				}
+				w.logger.Info("immich album synced from R2 folder",
+					slog.String("album", albumName),
+					slog.Int("added_assets", len(foundIDs)),
+					slog.Int("pending_assets", len(stillMissing)),
+				)
+			}
+
+			if len(stillMissing) == 0 {
+				delete(pending, albumName)
+			} else {
+				pending[albumName] = stillMissing
+			}
+		}
+	}
+
+	if len(pending) > 0 {
+		remaining := 0
+		for _, keys := range pending {
+			remaining += len(keys)
+		}
+		w.logger.Warn("immich album sync finished with unindexed assets remaining",
+			slog.Int("remaining_albums", len(pending)),
+			slog.Int("remaining_assets", remaining),
+		)
+	}
+}
+
+func groupKeysByAlbum(r2Prefix string, keys []string) map[string][]string {
+	out := make(map[string][]string)
+	for _, key := range keys {
+		rel := strings.TrimLeft(key, "/")
+		if r2Prefix != "" && strings.HasPrefix(rel, r2Prefix) {
+			rel = strings.TrimPrefix(rel, r2Prefix)
+		}
+		dir := path.Dir(rel)
+		if dir == "." || dir == "" || dir == "/" {
+			continue
+		}
+		if defaultDateFolderRe.MatchString(dir) {
+			continue
+		}
+		out[dir] = append(out[dir], key)
+	}
+	return out
 }
 
 var errScanInProgress = &retryableError{msg: "immich library scan already in progress"}

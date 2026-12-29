@@ -566,6 +566,123 @@ func TestWorkerDoesNotDeadlockOnStaleMissingPath(t *testing.T) {
 	w.Stop(stopCtx)
 }
 
+func TestImmichClientAndWorkerAlbumSync(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		createdAlbums  []string
+		addedByAlbumID = make(map[string][]string)
+		searchAttempts atomic.Int32
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/libraries/lib-1/scan":
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/jobs":
+			_, _ = w.Write([]byte(`{"library":{"jobCounts":{"active":0,"waiting":0,"delayed":0}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/albums":
+			_, _ = w.Write([]byte(`[{"id":"alb-existing","albumName":"Family"}]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/albums":
+			var body struct {
+				AlbumName string `json:"albumName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			createdAlbums = append(createdAlbums, body.AlbumName)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"id":"alb-new","albumName":"` + body.AlbumName + `"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			var body struct {
+				OriginalFileName string `json:"originalFileName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			attempt := searchAttempts.Add(1)
+			if body.OriginalFileName == "u2-beach.jpg" && attempt == 1 {
+				// Simulate Immich not having indexed the file on the first attempt.
+				_, _ = w.Write([]byte(`{"assets":{"items":[]}}`))
+				return
+			}
+			if body.OriginalFileName == "u1-home.jpg" {
+				_, _ = w.Write([]byte(`{"assets":{"items":[{"id":"asset-1","originalFileName":"u1-home.jpg","originalPath":"/mnt/r2/galleries/personal/Family/u1-home.jpg"}]}}`))
+				return
+			}
+			if body.OriginalFileName == "u2-beach.jpg" {
+				_, _ = w.Write([]byte(`{"assets":{"items":[{"id":"asset-2","originalFileName":"u2-beach.jpg","originalPath":"/mnt/r2/galleries/personal/Trips/Goa/u2-beach.jpg"}]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"assets":{"items":[]}}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/albums/") && strings.HasSuffix(r.URL.Path, "/assets"):
+			albumID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/albums/"), "/assets")
+			var body struct {
+				IDs []string `json:"ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			addedByAlbumID[albumID] = append(addedByAlbumID[albumID], body.IDs...)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rc := &fakeRclone{}
+	im := NewImmichClient(ImmichConfig{
+		BaseURL:   ts.URL,
+		APIKey:    "secret",
+		LibraryID: "lib-1",
+	})
+
+	w := NewWorker(st, rc, im, logger, 0)
+	w.SetR2Prefix("galleries/personal/")
+	w.SetAlbumSyncDelays([]time.Duration{0, 20 * time.Millisecond})
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	keys := []string{
+		"galleries/personal/2026/12/u0-default.jpg", // should be skipped (YYYY/MM)
+		"galleries/personal/Family/u1-home.jpg",
+		"galleries/personal/Trips/Goa/u2-beach.jpg",
+	}
+	if err := w.RequestSync(ctx, "upload", keys); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(addedByAlbumID["alb-existing"]) == 1 && len(addedByAlbumID["alb-new"]) == 1
+	})
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	w.Stop(stopCtx)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(createdAlbums) != 1 || createdAlbums[0] != "Trips/Goa" {
+		t.Fatalf("expected only Trips/Goa album created, got %v", createdAlbums)
+	}
+	if addedByAlbumID["alb-existing"][0] != "asset-1" {
+		t.Fatalf("unexpected existing album assets: %v", addedByAlbumID["alb-existing"])
+	}
+	if addedByAlbumID["alb-new"][0] != "asset-2" {
+		t.Fatalf("unexpected new album assets: %v", addedByAlbumID["alb-new"])
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

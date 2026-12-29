@@ -1,11 +1,13 @@
 package gallery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 )
@@ -16,6 +18,10 @@ import (
 //   - POST /api/libraries/{id}/scan         (stable; requires library.update)
 //   - GET  /api/libraries/{id}/statistics   (library asset statistics)
 //   - GET  /api/jobs                        (legacy/deprecated queue status; used best-effort for overlap detection)
+//   - GET  /api/albums                      (list albums)
+//   - POST /api/albums                      (create album matching R2 folder prefix)
+//   - PUT  /api/albums/{id}/assets          (add indexed external-library asset IDs to album)
+//   - POST /api/search/metadata             (locate indexed assets by originalFileName / originalPath)
 type ImmichClient struct {
 	baseURL    string
 	apiKey     string
@@ -146,6 +152,155 @@ func (c *ImmichClient) GetLibraryStatistics(ctx context.Context) (*LibraryStatis
 		return nil, fmt.Errorf("decode immich library statistics: %w", err)
 	}
 	return &stats, nil
+}
+
+// ImmichAlbum represents the subset of Immich's album DTO used for folder-to-album syncing.
+type ImmichAlbum struct {
+	ID        string `json:"id"`
+	AlbumName string `json:"albumName"`
+}
+
+// ListAlbums fetches all albums accessible to the API key via GET /api/albums.
+func (c *ImmichClient) ListAlbums(ctx context.Context) ([]ImmichAlbum, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/albums", nil)
+	if err != nil {
+		return nil, err
+	}
+	c.setAuthHeaders(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("immich list albums request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("immich list albums returned status %d", resp.StatusCode)
+	}
+	var albums []ImmichAlbum
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&albums); err != nil {
+		return nil, fmt.Errorf("decode immich albums: %w", err)
+	}
+	return albums, nil
+}
+
+// CreateAlbum creates an album in Immich via POST /api/albums.
+func (c *ImmichClient) CreateAlbum(ctx context.Context, name string) (*ImmichAlbum, error) {
+	payload, err := json.Marshal(struct {
+		AlbumName string `json:"albumName"`
+	}{AlbumName: name})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/albums", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	c.setAuthHeaders(req)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("immich create album request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("immich create album returned status %d", resp.StatusCode)
+	}
+	var album ImmichAlbum
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&album); err != nil {
+		return nil, fmt.Errorf("decode immich created album: %w", err)
+	}
+	return &album, nil
+}
+
+// AddAssetsToAlbum adds asset UUIDs to an existing Immich album via PUT /api/albums/{id}/assets.
+func (c *ImmichClient) AddAssetsToAlbum(ctx context.Context, albumID string, assetIDs []string) error {
+	if len(assetIDs) == 0 {
+		return nil
+	}
+	payload, err := json.Marshal(struct {
+		IDs []string `json:"ids"`
+	}{IDs: assetIDs})
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/api/albums/%s/assets", c.baseURL, albumID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	c.setAuthHeaders(req)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("immich add album assets request: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("immich add album assets returned status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// FindAssetIDByObjectKey looks up an already-indexed Immich asset corresponding to an R2 object key
+// via POST /api/search/metadata. Returns ("", nil) if the asset is not yet indexed by Immich.
+func (c *ImmichClient) FindAssetIDByObjectKey(ctx context.Context, objectKey string) (string, error) {
+	baseName := path.Base(objectKey)
+	payload, err := json.Marshal(struct {
+		OriginalFileName string `json:"originalFileName"`
+	}{OriginalFileName: baseName})
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/search/metadata", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	c.setAuthHeaders(req)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("immich search metadata request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("immich search metadata returned status %d", resp.StatusCode)
+	}
+	var searchResp struct {
+		Assets struct {
+			Items []struct {
+				ID               string `json:"id"`
+				OriginalFileName string `json:"originalFileName"`
+				OriginalPath     string `json:"originalPath"`
+			} `json:"items"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&searchResp); err != nil {
+		return "", fmt.Errorf("decode immich search metadata: %w", err)
+	}
+
+	items := searchResp.Assets.Items
+	if len(items) == 0 {
+		return "", nil
+	}
+	normalizedKey := strings.TrimLeft(objectKey, "/")
+	for _, it := range items {
+		normPath := strings.ReplaceAll(it.OriginalPath, "\\", "/")
+		if normPath == normalizedKey || strings.HasSuffix(normPath, "/"+normalizedKey) {
+			return it.ID, nil
+		}
+	}
+	if len(items) == 1 && items[0].OriginalFileName == baseName {
+		return items[0].ID, nil
+	}
+	return "", nil
 }
 
 func (c *ImmichClient) setAuthHeaders(req *http.Request) {
