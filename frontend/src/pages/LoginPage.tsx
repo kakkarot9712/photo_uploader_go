@@ -62,7 +62,7 @@ export function LoginPage() {
   };
 
   return (
-    <div className="safe-pt safe-pb flex min-h-screen items-center justify-center bg-slate-50 px-4 py-10 dark:bg-slate-950">
+    <div className="flex min-h-screen items-center justify-center bg-slate-50 pt-[calc(2.5rem+var(--safe-top))] pr-[calc(1rem+var(--safe-right))] pb-[calc(2.5rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] dark:bg-slate-950">
       <div className="w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center text-center">
           <img src="/favicon.svg" alt="" className="mb-3 h-12 w-12 rounded-xl shadow-xs" />

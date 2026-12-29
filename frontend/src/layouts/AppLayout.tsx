@@ -117,7 +117,7 @@ export function AppLayout() {
 
       {/* Main area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="safe-pt sticky top-0 z-20 flex items-center justify-between border-b border-slate-200 bg-white/95 px-4 py-3 backdrop-blur md:hidden dark:border-slate-800 dark:bg-slate-900/95">
+        <header className="sticky top-0 z-20 flex items-center justify-between border-b border-slate-200 bg-white/95 pt-[calc(0.75rem+var(--safe-top))] pr-[calc(1rem+var(--safe-right))] pb-3 pl-[calc(1rem+var(--safe-left))] backdrop-blur md:hidden dark:border-slate-800 dark:bg-slate-900/95">
           <div className="flex items-center gap-2">
             <img src="/favicon.svg" alt="" className="h-7 w-7 rounded-md" />
             <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -138,14 +138,14 @@ export function AppLayout() {
 
         <OfflineBanner />
 
-        <main className="safe-px mx-auto w-full max-w-5xl flex-1 px-4 pt-5 pb-24 md:px-8 md:py-8">
+        <main className="mx-auto w-full max-w-5xl flex-1 pt-5 pr-[calc(1rem+var(--safe-right))] pb-[calc(6rem+var(--safe-bottom))] pl-[calc(1rem+var(--safe-left))] md:py-8 md:pr-[calc(2rem+var(--safe-right))] md:pl-[calc(2rem+var(--safe-left))]">
           <Outlet />
         </main>
 
         {/* Mobile bottom navigation */}
         <nav
           aria-label="Mobile navigation"
-          className="safe-pb fixed right-0 bottom-0 left-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur md:hidden dark:border-slate-800 dark:bg-slate-900/95"
+          className="safe-pb safe-px fixed right-0 bottom-0 left-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur md:hidden dark:border-slate-800 dark:bg-slate-900/95"
         >
           <div className="grid grid-cols-4">
             {NAV_ITEMS.map(({ to, label, icon: Icon, end }) => (

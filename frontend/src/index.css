@@ -36,15 +36,17 @@ body {
   -webkit-tap-highlight-color: transparent;
 }
 
-.safe-pt {
-  padding-top: var(--safe-top);
-}
+@layer utilities {
+  .safe-pt {
+    padding-top: var(--safe-top);
+  }
 
-.safe-pb {
-  padding-bottom: var(--safe-bottom);
-}
+  .safe-pb {
+    padding-bottom: var(--safe-bottom);
+  }
 
-.safe-px {
-  padding-left: var(--safe-left);
-  padding-right: var(--safe-right);
+  .safe-px {
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
+  }
 }
