@@ -70,6 +70,7 @@ fun DashboardScreen(
     username: String,
     onGoToUpload: () -> Unit,
     onGoToPhotos: () -> Unit,
+    onOpenUploadProgress: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -375,6 +376,21 @@ fun DashboardScreen(
                                 if (queuedCount > 0) "Upload Photos ($queuedCount active)" else "Upload Photos",
                                 fontWeight = FontWeight.SemiBold,
                             )
+                        }
+                        if (queue.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = onOpenUploadProgress,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (queuedCount > 0) "View Upload Progress ($queuedCount)" else "View Upload Progress",
+                                )
+                            }
                         }
                         OutlinedButton(
                             onClick = onGoToPhotos,

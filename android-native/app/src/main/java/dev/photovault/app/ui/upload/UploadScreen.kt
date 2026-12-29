@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudUpload
@@ -38,7 +39,7 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.automirrored.outlined.ViewList
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -97,6 +98,7 @@ import kotlinx.coroutines.withContext
 fun UploadScreen(
     container: AppContainer,
     onOpenGalleryPicker: () -> Unit,
+    onOpenUploadProgress: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -185,6 +187,19 @@ fun UploadScreen(
             TopAppBar(
                 title = { Text("Upload", fontWeight = FontWeight.Bold) },
                 actions = {
+                    if (queue.isNotEmpty()) {
+                        IconButton(onClick = onOpenUploadProgress) {
+                            Icon(
+                                imageVector = Icons.Outlined.Sync,
+                                contentDescription = "Upload progress",
+                                tint = if (activeCount > 0 || workerRunning) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                    }
                     IconButton(onClick = { galleryView = !galleryView }) {
                         Icon(
                             imageVector = if (galleryView) Icons.AutoMirrored.Outlined.ViewList else Icons.Outlined.GridView,
@@ -270,7 +285,9 @@ fun UploadScreen(
                                 (if (failedCount > 0) " • $failedCount failed" else ""),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable(onClick = onOpenUploadProgress),
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (failedCount > 0 && activeCount == 0) {
@@ -278,6 +295,7 @@ fun UploadScreen(
                                     scope.launch {
                                         container.uploadRepository.retryAllFailed()
                                         startUploadWork()
+                                        onOpenUploadProgress()
                                     }
                                 }) {
                                     Text("Retry failed")
@@ -285,17 +303,17 @@ fun UploadScreen(
                             }
                             if (workerRunning || activeCount > 0) {
                                 OutlinedButton(
-                                    onClick = {
-                                        container.uploadScheduler.cancelAll()
-                                        scope.launch { container.uploadRepository.cancelAll() }
-                                    },
+                                    onClick = onOpenUploadProgress,
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 ) {
-                                    Text("Cancel")
+                                    Text("Progress")
                                 }
                             } else if (queuedCount > 0) {
                                 Button(
-                                    onClick = { startUploadWork() },
+                                    onClick = {
+                                        startUploadWork()
+                                        onOpenUploadProgress()
+                                    },
                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                                 ) {
                                     Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))

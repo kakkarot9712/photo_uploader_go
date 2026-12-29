@@ -184,6 +184,95 @@ class DeviceMediaRepository(
         )
     }
 
+    suspend fun loadAllPhotosInAlbum(
+        albumId: String = ALL_ALBUMS_ID,
+    ): List<DevicePhoto> = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val collection = mediaCollectionUri()
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.MIME_TYPE,
+            MediaStore.Images.Media.SIZE,
+            MediaStore.Images.Media.DATE_ADDED,
+            MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.BUCKET_ID,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Images.Media.WIDTH,
+            MediaStore.Images.Media.HEIGHT,
+        )
+
+        val selection = if (albumId != ALL_ALBUMS_ID) {
+            "${MediaStore.Images.Media.BUCKET_ID} = ?"
+        } else {
+            null
+        }
+        val selectionArgs = if (albumId != ALL_ALBUMS_ID) arrayOf(albumId) else null
+
+        val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val args = Bundle().apply {
+                putStringArray(
+                    ContentResolver.QUERY_ARG_SORT_COLUMNS,
+                    arrayOf(MediaStore.Images.Media.DATE_MODIFIED, MediaStore.Images.Media._ID),
+                )
+                putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
+                if (selection != null && selectionArgs != null) {
+                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                }
+            }
+            resolver.query(collection, projection, args, null)
+        } else {
+            val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC, ${MediaStore.Images.Media._ID} DESC"
+            resolver.query(collection, projection, selection, selectionArgs, sortOrder)
+        }
+
+        val items = ArrayList<DevicePhoto>()
+        cursor?.use { c ->
+            val idIdx = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val nameIdx = c.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+            val mimeIdx = c.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
+            val sizeIdx = c.getColumnIndex(MediaStore.Images.Media.SIZE)
+            val addedIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
+            val modIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
+            val bucketIdIdx = c.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
+            val bucketNameIdx = c.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            val widthIdx = c.getColumnIndex(MediaStore.Images.Media.WIDTH)
+            val heightIdx = c.getColumnIndex(MediaStore.Images.Media.HEIGHT)
+
+            while (c.moveToNext()) {
+                val id = c.getLong(idIdx)
+                val size = if (sizeIdx >= 0) c.getLong(sizeIdx) else 0L
+                val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty().ifBlank { "photo_$id.jpg" } else "photo_$id.jpg"
+                val mime = if (mimeIdx >= 0) c.getString(mimeIdx).orEmpty() else ""
+                val added = if (addedIdx >= 0) c.getLong(addedIdx) else 0L
+                val mod = if (modIdx >= 0) c.getLong(modIdx) else added
+                val bId = if (bucketIdIdx >= 0) c.getString(bucketIdIdx).orEmpty() else ""
+                val bName = if (bucketNameIdx >= 0) c.getString(bucketNameIdx).orEmpty() else ""
+                val w = if (widthIdx >= 0) c.getInt(widthIdx) else 0
+                val h = if (heightIdx >= 0) c.getInt(heightIdx) else 0
+                val uri = ContentUris.withAppendedId(collection, id)
+                items.add(
+                    DevicePhoto(
+                        id = id,
+                        uri = uri,
+                        filename = name,
+                        mimeType = mime,
+                        size = size,
+                        dateAddedSec = added,
+                        dateModifiedSec = mod,
+                        bucketId = bId,
+                        bucketName = bName,
+                        width = w,
+                        height = h,
+                    ),
+                )
+            }
+        }
+
+        items
+    }
+
     private fun mediaCollectionUri(): Uri {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)

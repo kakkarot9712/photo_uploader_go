@@ -276,7 +276,7 @@ fun FolderBrowserCard(
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedTextField(
@@ -285,9 +285,10 @@ fun FolderBrowserCard(
                             newFolderName = it
                             newFolderError = null
                         },
-                        label = { Text("New folder name") },
-                        placeholder = { Text("e.g. trips/goa") },
+                        label = { Text("New folder name", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        placeholder = { Text("e.g. trips/goa", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
                         isError = newFolderError != null,
                         supportingText = newFolderError?.let { msg -> { Text(msg) } },
                         modifier = Modifier.weight(1f),
@@ -312,8 +313,12 @@ fun FolderBrowserCard(
                                 newFolderError = err.message ?: "Invalid folder path."
                             }
                         },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .padding(top = 8.dp)
+                            .height(56.dp),
                     ) {
-                        Text("Create")
+                        Text("Create", maxLines = 1)
                     }
                 }
             }
@@ -409,9 +414,10 @@ fun AlbumAssignSheet(
                     text = it
                     validationError = null
                 },
-                label = { Text("R2 folder / Immich album path") },
-                placeholder = { Text("Leave empty for YYYY/MM") },
+                label = { Text("R2 folder / Immich album path", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                placeholder = { Text("Leave empty for YYYY/MM", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
+                shape = RoundedCornerShape(12.dp),
                 isError = validationError != null,
                 supportingText = validationError?.let { msg -> { Text(msg) } },
                 modifier = Modifier.fillMaxWidth(),

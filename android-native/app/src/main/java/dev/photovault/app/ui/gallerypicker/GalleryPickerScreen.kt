@@ -47,6 +47,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -108,11 +109,58 @@ fun GalleryPickerScreen(
 
     var loading by remember { mutableStateOf(false) }
     var loadingMore by remember { mutableStateOf(false) }
+    var selectingAll by remember { mutableStateOf(false) }
     var hasMore by remember { mutableStateOf(false) }
     var nextOffset by remember { mutableIntStateOf(0) }
     var lightboxIndex by remember { mutableStateOf<Int?>(null) }
 
     val gridState = rememberLazyGridState()
+
+    val allSelectedInCurrentAlbum by remember {
+        derivedStateOf {
+            val albumCount = albums.firstOrNull { it.id == selectedAlbumId }?.count ?: 0
+            if (albumCount <= 0) {
+                false
+            } else if (selectedAlbumId == DeviceMediaRepository.ALL_ALBUMS_ID) {
+                selectedOrder.size >= albumCount
+            } else {
+                selectedOrder.count { photoById[it]?.bucketId == selectedAlbumId } >= albumCount
+            }
+        }
+    }
+
+    fun toggleSelectAllInCurrentAlbum() {
+        if (selectingAll || loading) return
+        if (allSelectedInCurrentAlbum) {
+            if (selectedAlbumId == DeviceMediaRepository.ALL_ALBUMS_ID) {
+                selectedOrder.clear()
+            } else {
+                selectedOrder.removeAll { photoById[it]?.bucketId == selectedAlbumId }
+            }
+            return
+        }
+        val targetAlbumId = selectedAlbumId
+        selectingAll = true
+        scope.launch {
+            val allPhotos = if (!hasMore) {
+                photos.toList()
+            } else {
+                mediaRepository.loadAllPhotosInAlbum(targetAlbumId)
+            }
+            val existing = selectedOrder.toHashSet()
+            val toAdd = ArrayList<Long>()
+            for (photo in allPhotos) {
+                photoById[photo.id] = photo
+                if (existing.add(photo.id)) {
+                    toAdd.add(photo.id)
+                }
+            }
+            if (toAdd.isNotEmpty()) {
+                selectedOrder.addAll(toAdd)
+            }
+            selectingAll = false
+        }
+    }
 
     fun loadAlbum(albumId: String) {
         selectedAlbumId = albumId
@@ -314,64 +362,91 @@ fun GalleryPickerScreen(
                     }
                 }
 
-                // Album dropdown selector
+                // Album dropdown selector + Select all toggle
                 if (albums.isNotEmpty()) {
                     var albumMenuExpanded by remember { mutableStateOf(false) }
                     val selectedAlbum = albums.firstOrNull { it.id == selectedAlbumId } ?: albums.first()
-                    ExposedDropdownMenuBox(
-                        expanded = albumMenuExpanded,
-                        onExpandedChange = { albumMenuExpanded = it },
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        OutlinedTextField(
-                            value = "${selectedAlbum.name} (${selectedAlbum.count})",
-                            onValueChange = {},
-                            readOnly = true,
-                            singleLine = true,
-                            label = { Text("Album") },
-                            trailingIcon = {
-                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = albumMenuExpanded)
-                            },
-                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .menuAnchor(MenuAnchorType.PrimaryNotEditable)
-                                .fillMaxWidth(),
-                        )
-                        ExposedDropdownMenu(
+                        ExposedDropdownMenuBox(
                             expanded = albumMenuExpanded,
-                            onDismissRequest = { albumMenuExpanded = false },
+                            onExpandedChange = { albumMenuExpanded = it },
+                            modifier = Modifier.weight(1f),
                         ) {
-                            albums.forEach { album ->
-                                val isSelected = album.id == selectedAlbumId
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = "${album.name} (${album.count})",
-                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    },
-                                    trailingIcon = if (isSelected) {
-                                        {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = "Selected",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp),
+                            OutlinedTextField(
+                                value = "${selectedAlbum.name} (${selectedAlbum.count})",
+                                onValueChange = {},
+                                readOnly = true,
+                                singleLine = true,
+                                label = { Text("Album", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                trailingIcon = {
+                                    ExposedDropdownMenuDefaults.TrailingIcon(expanded = albumMenuExpanded)
+                                },
+                                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                    .fillMaxWidth(),
+                            )
+                            ExposedDropdownMenu(
+                                expanded = albumMenuExpanded,
+                                onDismissRequest = { albumMenuExpanded = false },
+                            ) {
+                                albums.forEach { album ->
+                                    val isSelected = album.id == selectedAlbumId
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "${album.name} (${album.count})",
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    onClick = {
-                                        albumMenuExpanded = false
-                                        if (album.id != selectedAlbumId) loadAlbum(album.id)
-                                    },
-                                    contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding,
+                                        },
+                                        trailingIcon = if (isSelected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = "Selected",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            albumMenuExpanded = false
+                                            if (album.id != selectedAlbumId) loadAlbum(album.id)
+                                        },
+                                        contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding,
+                                    )
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { toggleSelectAllInCurrentAlbum() },
+                            enabled = !loading && !selectingAll && selectedAlbum.count > 0,
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                .height(56.dp),
+                        ) {
+                            if (selectingAll) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Text(
+                                    text = if (allSelectedInCurrentAlbum) "Deselect" else "Select all",
+                                    maxLines = 1,
                                 )
                             }
                         }

@@ -48,6 +48,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.core.network.PhotoVaultApiClient
@@ -176,9 +177,10 @@ fun LoginScreen(
                             connectionResult = null
                         },
                         label = { Text("Server URL") },
-                        placeholder = { Text("http://100.x.y.z:8080") },
+                        placeholder = { Text("http://100.x.y.z:8080", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         leadingIcon = { Icon(Icons.Outlined.Dns, contentDescription = null) },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Uri,
                             imeAction = ImeAction.Next,
@@ -212,6 +214,7 @@ fun LoginScreen(
                         label = { Text("Username") },
                         leadingIcon = { Icon(Icons.Outlined.Person, contentDescription = null) },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -230,6 +233,7 @@ fun LoginScreen(
                             }
                         },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
                         visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Password,

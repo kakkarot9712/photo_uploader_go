@@ -46,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.SingletonImageLoader
 import coil3.annotation.ExperimentalCoilApi
@@ -97,18 +98,20 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = backendUrl,
                         onValueChange = { backendUrl = it },
-                        label = { Text("Backend URL") },
-                        placeholder = { Text("http://100.x.y.z:8080") },
+                        label = { Text("Backend URL", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        placeholder = { Text("http://100.x.y.z:8080", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = immichUrl,
                         onValueChange = { immichUrl = it },
-                        label = { Text("Immich public URL (optional override)") },
-                        placeholder = { Text(meta?.immichPublicUrl ?: "https://immich.example.com") },
+                        label = { Text("Immich URL (optional override)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        placeholder = { Text(meta?.immichPublicUrl ?: "https://immich.example.com", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Spacer(Modifier.height(12.dp))
