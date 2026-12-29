@@ -8,16 +8,17 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    # Shares the Raspberry Pi host network so loopback-bound rclone RC (127.0.0.1:5572)
+    # and Immich (127.0.0.1:2283) are reachable without exposing them off loopback.
+    network_mode: host
     environment:
       DATA_DIR: /app/data
-      HOST: 0.0.0.0
-      PORT: "8080"
-    ports:
-      - "${PORT:-8080}:8080"
+      HOST: "${HOST:-0.0.0.0}"
+      PORT: "${PORT:-8080}"
     volumes:
       - photo-vault-data:/app/data
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      # Uncomment if RCLONE_MOUNT_PATH is set on the host so mount visibility checks work:
+      - /mnt/immich-r2:/mnt/immich-r2:ro,rslave
     # Distroless nonroot image has no curl/wget/sh; probe /healthz and /readyz externally.
     read_only: true
     tmpfs:
