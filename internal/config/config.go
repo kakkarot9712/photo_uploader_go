@@ -328,7 +328,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 				continue
 			}
 			if o == "*" {
-				errs = append(errs, "CORS_ALLOWED_ORIGINS must not contain wildcard '*'")
+				origins = append(origins, "*")
 				continue
 			}
 			if err := validateOrigin("CORS_ALLOWED_ORIGINS", o); err != nil {

@@ -143,14 +143,14 @@ export function SettingsPage() {
             Immich Gallery
           </h2>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Override the link to your private Immich gallery (e.g., Tailscale Serve HTTPS URL).
+            Override the link to your private Immich gallery (HTTP or HTTPS URL).
           </p>
         </div>
 
         <div className="flex flex-col gap-2 sm:flex-row">
           <input
             type="url"
-            placeholder={meta?.immichPublicUrl || 'https://raspberrypi.tailnet.ts.net:8443'}
+            placeholder={meta?.immichPublicUrl || 'http://192.168.1.10:2283'}
             value={immichDraft}
             onChange={(e) => setImmichDraft(e.target.value)}
             className="block flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -199,15 +199,18 @@ export function SettingsPage() {
             Backend Connection
           </h2>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Leave blank for self-hosted same-origin mode. Set to your Tailscale HTTPS hostname for
-            external hosting or native apps.
+            Leave blank for self-hosted same-origin mode. Set an HTTP or HTTPS backend URL for
+            external hosting or mobile apps.
           </p>
         </div>
 
         <div className="flex flex-col gap-2 sm:flex-row">
           <input
-            type="url"
-            placeholder="https://raspberrypi.tailnet.ts.net"
+            type="text"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            placeholder="http://192.168.1.10:8080 or https://pi.tailnet.ts.net"
             value={serverDraft}
             onChange={(e) => setServerDraft(e.target.value)}
             className="block flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"

@@ -144,18 +144,21 @@ export function LoginPage() {
                   className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
                   <Server className="h-3.5 w-3.5" aria-hidden="true" />
-                  Backend Tailscale HTTPS URL
+                  Backend URL (HTTP or HTTPS)
                 </label>
                 <input
                   id="server-url"
-                  type="url"
-                  placeholder="https://raspberrypi.tailnet.ts.net"
+                  type="text"
+                  inputMode="url"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  placeholder="http://192.168.1.10:8080 or https://pi.tailnet.ts.net"
                   value={serverDraft}
                   onChange={(e) => setServerDraft(e.target.value)}
                   className="block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                 />
                 <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                  Leave empty for self-hosted same-origin mode.
+                  Leave empty for same-origin mode. Missing scheme defaults to http://.
                 </p>
               </div>
             )}

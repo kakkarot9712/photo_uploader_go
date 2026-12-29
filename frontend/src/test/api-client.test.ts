@@ -22,10 +22,16 @@ describe('api client', () => {
     vi.restoreAllMocks();
   });
 
-  it('uses relative URLs in self-hosted mode and absolute URLs when configured', () => {
+  it('uses relative URLs in self-hosted mode and normalizes HTTP/HTTPS/schemeless URLs', () => {
     expect(buildApiUrl('/api/v1/photos')).toBe('/api/v1/photos');
     setSavedServerBaseUrl('https://pi.tailnet.ts.net/');
     expect(buildApiUrl('/api/v1/photos')).toBe('https://pi.tailnet.ts.net/api/v1/photos');
+    setSavedServerBaseUrl('http://192.168.1.20:8080/');
+    expect(buildApiUrl('/api/v1/photos')).toBe('http://192.168.1.20:8080/api/v1/photos');
+    setSavedServerBaseUrl('192.168.1.20:8080');
+    expect(buildApiUrl('/api/v1/photos')).toBe('http://192.168.1.20:8080/api/v1/photos');
+    setSavedServerBaseUrl('ftp://invalid.example');
+    expect(buildApiUrl('/api/v1/photos')).toBe('/api/v1/photos');
   });
 
   it('attaches Bearer Authorization and X-CSRF-Token headers with credentials omitted', async () => {

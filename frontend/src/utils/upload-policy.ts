@@ -97,10 +97,11 @@ export function sanitizeDisplayUrl(raw?: string): string {
 export function normalizeBaseUrl(raw?: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
+  const candidate = trimmed.includes('://') ? trimmed : `http://${trimmed}`;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(candidate);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return trimmed.replace(/\/+$/, '');
+      return candidate.replace(/\/+$/, '');
     }
   } catch {
     return '';

@@ -149,8 +149,13 @@ Native apps connect directly to the Raspberry Pi's Tailscale HTTPS hostname usin
 ### Configure backend CORS for native apps
 
 ```dotenv
-CORS_ALLOWED_ORIGINS=https://localhost,capacitor://localhost
+# Explicit origins (recommended for production):
+CORS_ALLOWED_ORIGINS=https://localhost,http://localhost,capacitor://localhost
+# Or allow any origin during mobile/LAN development (Bearer-only auth):
+# CORS_ALLOWED_ORIGINS=*
 ```
+
+> **Development HTTP note:** Cleartext `http://` traffic is enabled in `capacitor.config.ts` (`cleartext: true`, `android.allowMixedContent: true`), `AndroidManifest.xml` (`android:usesCleartextTraffic="true"`), and `Info.plist` (`NSAllowsArbitraryLoads`). Run `make cap-sync` to propagate config changes into native projects. Tighten these before publishing production store builds.
 
 ### Build & sync workflow
 

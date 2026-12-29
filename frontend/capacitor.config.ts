@@ -7,6 +7,10 @@ const config: CapacitorConfig = {
   server: {
     androidScheme: 'https',
     iosScheme: 'capacitor',
+    cleartext: true,
+  },
+  android: {
+    allowMixedContent: true,
   },
   plugins: {
     SplashScreen: {

@@ -445,3 +445,28 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestWildcardCORSAndHTTPCSP(t *testing.T) {
+	h := middleware.SecurityHeaders(middleware.CORS([]string{"*"})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/photos", nil)
+	req.Header.Set("Origin", "http://192.168.1.50:5173")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 preflight, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("expected wildcard ACAO header, got %q", got)
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); !strings.Contains(got, "connect-src 'self' http: https:") {
+		t.Fatalf("expected CSP connect-src to allow http: and https:, got %q", got)
+	}
+}

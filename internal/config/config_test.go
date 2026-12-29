@@ -84,7 +84,6 @@ func TestLoadFromLookupErrors(t *testing.T) {
 		{"presign too long", func(m map[string]string) { m["PRESIGNED_URL_TTL"] = "2h" }, "PRESIGNED_URL_TTL"},
 		{"invalid account id", func(m map[string]string) { m["R2_ACCOUNT_ID"] = "bad/id" }, "R2_ACCOUNT_ID"},
 		{"invalid log level", func(m map[string]string) { m["LOG_LEVEL"] = "verbose" }, "LOG_LEVEL"},
-		{"wildcard cors", func(m map[string]string) { m["CORS_ALLOWED_ORIGINS"] = "*" }, "CORS_ALLOWED_ORIGINS"},
 		{"invalid cors origin", func(m map[string]string) { m["CORS_ALLOWED_ORIGINS"] = "https://example.com/path" }, "CORS_ALLOWED_ORIGINS"},
 		{"invalid immich public url", func(m map[string]string) { m["IMMICH_PUBLIC_URL"] = "ftp://immich.local" }, "IMMICH_PUBLIC_URL"},
 	}
@@ -160,5 +159,17 @@ func TestLoadFromLookupOptionalEmptyPrefix(t *testing.T) {
 				t.Fatalf("expected empty R2Prefix for bucket root, got %q", cfg.R2Prefix)
 			}
 		})
+	}
+}
+
+func TestLoadFromLookupWildcardCORSAllowed(t *testing.T) {
+	env := validEnv()
+	env["CORS_ALLOWED_ORIGINS"] = "*"
+	cfg, err := LoadFromLookup(mapLookup(env))
+	if err != nil {
+		t.Fatalf("expected wildcard CORS to be valid for Bearer-only API, got error: %v", err)
+	}
+	if len(cfg.CORSAllowedOrigins) != 1 || cfg.CORSAllowedOrigins[0] != "*" {
+		t.Fatalf("unexpected CORSAllowedOrigins: %+v", cfg.CORSAllowedOrigins)
 	}
 }

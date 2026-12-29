@@ -45,7 +45,7 @@ func SecurityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: https:; connect-src 'self' https://*.r2.cloudflarestorage.com; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: http: https:; connect-src 'self' http: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -126,23 +126,41 @@ func ExtractSessionToken(r *http.Request) string {
 	return ""
 }
 
-// CORS applies an explicit origin allowlist for cross-origin Bearer API clients.
+// CORS applies an explicit origin allowlist (or wildcard "*" for Bearer-only dev/mobile access).
 // If allowedOrigins is empty, no CORS headers are added (same-origin default).
 func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
+	allowAll := false
 	allowed := make(map[string]struct{}, len(allowedOrigins))
 	for _, o := range allowedOrigins {
 		norm := strings.TrimRight(strings.TrimSpace(o), "/")
-		if norm != "" && norm != "*" {
+		if norm == "*" {
+			allowAll = true
+			continue
+		}
+		if norm != "" {
 			allowed[norm] = struct{}{}
 		}
 	}
 	return func(next http.Handler) http.Handler {
-		if len(allowed) == 0 {
+		if !allowAll && len(allowed) == 0 {
 			return next
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/")
 			if origin != "" {
+				if allowAll {
+					h := w.Header()
+					h.Set("Access-Control-Allow-Origin", "*")
+					h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+					h.Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token, Authorization")
+					h.Set("Access-Control-Max-Age", "3600")
+					if r.Method == http.MethodOptions {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					next.ServeHTTP(w, r)
+					return
+				}
 				w.Header().Add("Vary", "Origin")
 				if _, ok := allowed[origin]; ok {
 					h := w.Header()
