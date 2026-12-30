@@ -30,7 +30,6 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Collections
@@ -56,6 +55,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -71,6 +71,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -88,7 +89,7 @@ import dev.photovault.app.media.DevicePhoto
 import dev.photovault.app.media.MediaAccessLevel
 import dev.photovault.app.media.MediaPermissions
 import dev.photovault.app.ui.components.EmptyStateView
-import dev.photovault.app.ui.theme.BrandColors
+import dev.photovault.app.ui.theme.PhotoVaultTheme
 import kotlinx.coroutines.launch
 
 /**
@@ -308,8 +309,11 @@ fun GalleryPickerScreen(
         lightboxIndex = null
     }
 
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
     Box(modifier = Modifier.fillMaxSize()) {
         Scaffold(
+            modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
             topBar = {
                 TopAppBar(
                     title = {
@@ -336,13 +340,15 @@ fun GalleryPickerScreen(
                             }
                         }
                     },
+                    scrollBehavior = scrollBehavior,
                 )
             },
             bottomBar = {
                 if (selectedOrder.isNotEmpty()) {
                     Surface(
-                        shadowElevation = 8.dp,
-                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 3.dp,
+                        shadowElevation = 6.dp,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
@@ -380,7 +386,7 @@ fun GalleryPickerScreen(
                                     }
                                     onConfirmSelection(chosen)
                                 },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = MaterialTheme.shapes.medium,
                             ) {
                                 Text("Add ${selectedOrder.size} to Queue")
                             }
@@ -408,8 +414,8 @@ fun GalleryPickerScreen(
 
                 if (accessLevel == MediaAccessLevel.LIMITED) {
                     Surface(
-                        color = BrandColors.Amber100,
-                        contentColor = BrandColors.Amber700,
+                        color = PhotoVaultTheme.extendedColors.warningContainer,
+                        contentColor = PhotoVaultTheme.extendedColors.onWarningContainer,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Row(
@@ -457,7 +463,7 @@ fun GalleryPickerScreen(
                                     ExposedDropdownMenuDefaults.TrailingIcon(expanded = albumMenuExpanded)
                                 },
                                 colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
-                                shape = RoundedCornerShape(12.dp),
+                                shape = MaterialTheme.shapes.medium,
                                 modifier = Modifier
                                     .menuAnchor(MenuAnchorType.PrimaryNotEditable)
                                     .fillMaxWidth(),
@@ -501,7 +507,7 @@ fun GalleryPickerScreen(
                         OutlinedButton(
                             onClick = { toggleSelectAllInCurrentAlbum() },
                             enabled = !loading && !selectingAll && selectedAlbum.count > 0,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = MaterialTheme.shapes.medium,
                             contentPadding = PaddingValues(horizontal = 12.dp),
                             modifier = Modifier
                                 .padding(top = 8.dp)
@@ -527,7 +533,7 @@ fun GalleryPickerScreen(
                     Surface(
                         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
@@ -674,7 +680,7 @@ private fun GalleryPhotoTile(
                     if (selected) {
                         Modifier
                             .padding(4.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(MaterialTheme.shapes.small)
                     } else {
                         Modifier
                     },
@@ -697,11 +703,11 @@ private fun GalleryPhotoTile(
                 .size(24.dp)
                 .clip(CircleShape)
                 .background(
-                    if (selected) BrandColors.Sky600 else Color.Black.copy(alpha = 0.35f),
+                    if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.35f),
                 )
                 .border(
                     width = 1.5.dp,
-                    color = Color.White,
+                    color = if (selected) MaterialTheme.colorScheme.onPrimary else Color.White,
                     shape = CircleShape,
                 ),
             contentAlignment = Alignment.Center,
@@ -709,7 +715,7 @@ private fun GalleryPhotoTile(
             if (selectionNumber != null) {
                 Text(
                     text = selectionNumber.toString(),
-                    color = Color.White,
+                    color = MaterialTheme.colorScheme.onPrimary,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                 )
@@ -820,12 +826,17 @@ private fun PhotoLightboxOverlay(
                     modifier = Modifier
                         .size(28.dp)
                         .clip(CircleShape)
-                        .background(if (selectedNum != null) BrandColors.Sky500 else Color.Transparent)
-                        .border(2.dp, Color.White, CircleShape),
+                        .background(if (selectedNum != null) MaterialTheme.colorScheme.primary else Color.Transparent)
+                        .border(2.dp, if (selectedNum != null) MaterialTheme.colorScheme.onPrimary else Color.White, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (selectedNum != null) {
-                        Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = Color.White, modifier = Modifier.size(16.dp))
+                        Icon(
+                            Icons.Rounded.Check,
+                            contentDescription = "Selected",
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(16.dp),
+                        )
                     }
                 }
             }

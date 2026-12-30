@@ -56,6 +56,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -71,6 +72,7 @@ import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.ui.components.BadgeTone
 import dev.photovault.app.ui.components.EmptyStateView
 import dev.photovault.app.ui.components.StatusBadge
+import dev.photovault.app.ui.theme.PhotoVaultTheme
 import kotlinx.coroutines.launch
 
 data class UploadProgressGroups(
@@ -178,7 +180,10 @@ fun UploadProgressScreen(
         }
     }
 
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             TopAppBar(
                 title = {
@@ -218,11 +223,10 @@ fun UploadProgressScreen(
                         }
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+                scrollBehavior = scrollBehavior,
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
-        containerColor = MaterialTheme.colorScheme.background,
     ) { padding ->
         if (queue.isEmpty()) {
             EmptyStateView(
@@ -249,8 +253,8 @@ fun UploadProgressScreen(
             item(key = "summary") {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = MaterialTheme.shapes.large,
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
@@ -320,7 +324,7 @@ fun UploadProgressScreen(
                                             container.uploadScheduler.cancelAll()
                                             scope.launch { container.uploadRepository.cancelAll() }
                                         },
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = MaterialTheme.shapes.medium,
                                         modifier = Modifier.weight(1f),
                                     ) {
                                         Text("Cancel all", maxLines = 1)
@@ -328,7 +332,7 @@ fun UploadProgressScreen(
                                 } else if (queuedCount > 0) {
                                     Button(
                                         onClick = { startUploadWork() },
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = MaterialTheme.shapes.medium,
                                         modifier = Modifier.weight(1f),
                                     ) {
                                         Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -344,7 +348,7 @@ fun UploadProgressScreen(
                                                 startUploadWork()
                                             }
                                         },
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = MaterialTheme.shapes.medium,
                                         modifier = Modifier.weight(1f),
                                     ) {
                                         Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -505,12 +509,12 @@ private fun UploadProgressItemCard(
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
+        shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(
             containerColor = if (isActive) {
-                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
             } else {
-                MaterialTheme.colorScheme.surface
+                MaterialTheme.colorScheme.surfaceContainerLow
             },
         ),
         border = BorderStroke(
@@ -538,7 +542,7 @@ private fun UploadProgressItemCard(
                     alpha = if (isCompleted) 0.85f else 1f,
                     modifier = Modifier
                         .size(52.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .background(MaterialTheme.colorScheme.surfaceVariant),
                 )
                 Column(modifier = Modifier.weight(1f)) {
@@ -656,7 +660,7 @@ private fun UploadProgressItemCard(
                     Icon(
                         Icons.Outlined.WarningAmber,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.tertiary,
+                        tint = PhotoVaultTheme.extendedColors.warning,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(

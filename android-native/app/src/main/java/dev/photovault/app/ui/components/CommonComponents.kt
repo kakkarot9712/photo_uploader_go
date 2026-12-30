@@ -1,9 +1,7 @@
 package dev.photovault.app.ui.components
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -51,14 +49,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.photovault.app.core.model.UploadPolicy
-import dev.photovault.app.ui.theme.BrandColors
+import dev.photovault.app.ui.theme.PhotoVaultTheme
 
 enum class BadgeTone { NEUTRAL, INFO, SUCCESS, WARNING, ERROR }
 
@@ -68,12 +65,12 @@ fun StatusBadge(
     tone: BadgeTone,
     modifier: Modifier = Modifier,
 ) {
-    val dark = isSystemInDarkTheme()
+    val extended = PhotoVaultTheme.extendedColors
     val (bg, fg) = when (tone) {
-        BadgeTone.SUCCESS -> if (dark) BrandColors.Emerald950 to Color(0xFF6EE7B7) else BrandColors.Emerald100 to BrandColors.Emerald700
-        BadgeTone.INFO -> if (dark) Color(0xFF0C4A6E) to BrandColors.Sky400 else BrandColors.Sky100 to BrandColors.Sky700
-        BadgeTone.WARNING -> if (dark) BrandColors.Amber950 to Color(0xFFFCD34D) else BrandColors.Amber100 to BrandColors.Amber700
-        BadgeTone.ERROR -> if (dark) BrandColors.Rose950 to Color(0xFFFDA4AF) else BrandColors.Rose100 to BrandColors.Rose700
+        BadgeTone.SUCCESS -> extended.successContainer to extended.onSuccessContainer
+        BadgeTone.INFO -> extended.infoContainer to extended.onInfoContainer
+        BadgeTone.WARNING -> extended.warningContainer to extended.onWarningContainer
+        BadgeTone.ERROR -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
         BadgeTone.NEUTRAL -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -105,7 +102,7 @@ fun ErrorBanner(
         modifier = modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.errorContainer,
         contentColor = MaterialTheme.colorScheme.onErrorContainer,
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.medium,
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -145,8 +142,8 @@ fun EmptyStateView(
         verticalArrangement = Arrangement.Center,
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = MaterialTheme.shapes.large,
         ) {
             Icon(
                 imageVector = icon,
@@ -198,8 +195,8 @@ fun FolderBrowserCard(
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
@@ -288,7 +285,7 @@ fun FolderBrowserCard(
                         label = { Text("New folder name", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         placeholder = { Text("e.g. trips/goa", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = MaterialTheme.shapes.medium,
                         isError = newFolderError != null,
                         supportingText = newFolderError?.let { msg -> { Text(msg) } },
                         modifier = Modifier.weight(1f),
@@ -313,7 +310,7 @@ fun FolderBrowserCard(
                                 newFolderError = err.message ?: "Invalid folder path."
                             }
                         },
-                        shape = RoundedCornerShape(12.dp),
+                        shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .padding(top = 8.dp)
                             .height(56.dp),
@@ -417,7 +414,7 @@ fun AlbumAssignSheet(
                 label = { Text("R2 folder / Immich album path", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 placeholder = { Text("Leave empty for YYYY/MM", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 singleLine = true,
-                shape = RoundedCornerShape(12.dp),
+                shape = MaterialTheme.shapes.medium,
                 isError = validationError != null,
                 supportingText = validationError?.let { msg -> { Text(msg) } },
                 modifier = Modifier.fillMaxWidth(),

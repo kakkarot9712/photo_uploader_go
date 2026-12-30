@@ -3,6 +3,7 @@ package dev.photovault.app.core.storage
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -38,6 +39,7 @@ data class AppSettings(
     val immichUrlOverride: String = "",
     val uploadConcurrency: Int = 4,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val dynamicColor: Boolean = true,
     val defaultUploadFolder: String = "",
 )
 
@@ -55,6 +57,7 @@ class SessionPreferences(private val context: Context) {
         val IMMICH_URL_OVERRIDE = stringPreferencesKey("immich_url_override")
         val UPLOAD_CONCURRENCY = intPreferencesKey("upload_concurrency")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val DEFAULT_UPLOAD_FOLDER = stringPreferencesKey("default_upload_folder")
     }
 
@@ -159,6 +162,13 @@ class SessionPreferences(private val context: Context) {
         }
     }
 
+    suspend fun setDynamicColor(enabled: Boolean) {
+        _settings.value = _settings.value.copy(dynamicColor = enabled)
+        context.photoVaultDataStore.edit { prefs ->
+            prefs[Keys.DYNAMIC_COLOR] = enabled
+        }
+    }
+
     suspend fun setDefaultUploadFolder(folder: String) {
         val normalized = UploadPolicy.normalizeFolderPrefix(folder).getOrDefault("")
         _settings.value = _settings.value.copy(defaultUploadFolder = normalized)
@@ -188,6 +198,7 @@ class SessionPreferences(private val context: Context) {
             immichUrlOverride = prefs[Keys.IMMICH_URL_OVERRIDE].orEmpty(),
             uploadConcurrency = (prefs[Keys.UPLOAD_CONCURRENCY] ?: 4).coerceIn(1, 8),
             themeMode = theme,
+            dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: true,
             defaultUploadFolder = prefs[Keys.DEFAULT_UPLOAD_FOLDER].orEmpty(),
         )
     }
