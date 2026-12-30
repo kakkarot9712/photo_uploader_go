@@ -3,6 +3,7 @@ package dev.photovault.app.ui.gallerypicker
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -89,6 +91,34 @@ import dev.photovault.app.ui.components.EmptyStateView
 import dev.photovault.app.ui.theme.BrandColors
 import kotlinx.coroutines.launch
 
+/**
+ * Returns the IDs of unselected assets located strictly between the first and last
+ * already-selected asset in [orderedIds], preserving the order of [orderedIds].
+ */
+fun findUnselectedBetweenIds(
+    orderedIds: List<Long>,
+    selectedIds: Set<Long>,
+): List<Long> {
+    if (orderedIds.size < 3 || selectedIds.size < 2) return emptyList()
+    var firstIdx = -1
+    var lastIdx = -1
+    for (i in orderedIds.indices) {
+        if (orderedIds[i] in selectedIds) {
+            if (firstIdx == -1) firstIdx = i
+            lastIdx = i
+        }
+    }
+    if (firstIdx == -1 || lastIdx - firstIdx <= 1) return emptyList()
+    val result = ArrayList<Long>()
+    for (i in (firstIdx + 1) until lastIdx) {
+        val id = orderedIds[i]
+        if (id !in selectedIds) {
+            result.add(id)
+        }
+    }
+    return result
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryPickerScreen(
@@ -126,6 +156,45 @@ fun GalleryPickerScreen(
             } else {
                 selectedOrder.count { photoById[it]?.bucketId == selectedAlbumId } >= albumCount
             }
+        }
+    }
+
+    val unselectedBetweenIds by remember {
+        derivedStateOf {
+            val selectedSet = selectedOrder.toHashSet()
+            findUnselectedBetweenIds(photos.map { it.id }, selectedSet)
+        }
+    }
+
+    fun selectBetweenSelected() {
+        if (selectingAll || loading) return
+        val targetAlbumId = selectedAlbumId
+        val selectedSet = selectedOrder.toHashSet()
+        val loadedIds = photos.map { it.id }.toHashSet()
+        val hasSelectedOutsideLoaded = if (targetAlbumId == DeviceMediaRepository.ALL_ALBUMS_ID) {
+            selectedOrder.any { it !in loadedIds }
+        } else {
+            selectedOrder.any { photoById[it]?.bucketId == targetAlbumId && it !in loadedIds }
+        }
+
+        if (!hasMore || !hasSelectedOutsideLoaded) {
+            val toAdd = findUnselectedBetweenIds(photos.map { it.id }, selectedSet)
+            if (toAdd.isNotEmpty()) {
+                selectedOrder.addAll(toAdd)
+            }
+            return
+        }
+
+        selectingAll = true
+        scope.launch {
+            val allPhotos = mediaRepository.loadAllPhotosInAlbum(targetAlbumId)
+            allPhotos.forEach { photoById[it.id] = it }
+            val currentSelected = selectedOrder.toHashSet()
+            val toAdd = findUnselectedBetweenIds(allPhotos.map { it.id }, currentSelected)
+            if (toAdd.isNotEmpty()) {
+                selectedOrder.addAll(toAdd)
+            }
+            selectingAll = false
         }
     }
 
@@ -446,6 +515,50 @@ fun GalleryPickerScreen(
                             } else {
                                 Text(
                                     text = if (allSelectedInCurrentAlbum) "Deselect" else "Select all",
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Contextual action to select all assets between already-selected assets
+                AnimatedVisibility(visible = unselectedBetweenIds.isNotEmpty() && !loading) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SelectAll,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "${unselectedBetweenIds.size} unselected between selection",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { selectBetweenSelected() },
+                                enabled = !selectingAll,
+                            ) {
+                                Text(
+                                    text = "Select",
+                                    fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                 )
                             }
