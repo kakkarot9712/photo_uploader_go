@@ -8,6 +8,7 @@ import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
+import dev.photovault.app.media.MediaStoreVideoThumbnailFetcher
 import dev.photovault.app.work.UploadWorker
 import okio.Path.Companion.toOkioPath
 
@@ -36,6 +37,7 @@ class PhotoVaultApp : Application(), SingletonImageLoader.Factory {
                     .build()
             }
             .components {
+                add(MediaStoreVideoThumbnailFetcher.Factory(this@PhotoVaultApp))
                 add(OkHttpNetworkFetcherFactory(callFactory = { container.apiClient.r2HttpClient }))
             }
             .crossfade(true)

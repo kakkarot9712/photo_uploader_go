@@ -1,5 +1,6 @@
 package dev.photovault.app.ui.gallerypicker
 
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -120,10 +122,25 @@ fun findUnselectedBetweenIds(
     return result
 }
 
+fun formatVideoDuration(durationMs: Long): String {
+    if (durationMs <= 0L) return "0:00"
+    val totalSeconds = durationMs / 1000L
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        "%d:%02d:%02d".format(hours, minutes, seconds)
+    } else {
+        "%d:%02d".format(minutes, seconds)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryPickerScreen(
     mediaRepository: DeviceMediaRepository,
+    initialAlbumId: String = DeviceMediaRepository.ALL_ALBUMS_ID,
+    onAlbumSelected: (String) -> Unit = {},
     onBack: () -> Unit,
     onConfirmSelection: (List<SelectedLocalPhoto>) -> Unit,
 ) {
@@ -131,8 +148,11 @@ fun GalleryPickerScreen(
     val scope = rememberCoroutineScope()
 
     var accessLevel by remember { mutableStateOf(MediaPermissions.accessLevel(context)) }
+    var hasVideoAccess by remember { mutableStateOf(MediaPermissions.hasVideoAccess(context)) }
     var albums by remember { mutableStateOf<List<DeviceAlbum>>(emptyList()) }
-    var selectedAlbumId by remember { mutableStateOf(DeviceMediaRepository.ALL_ALBUMS_ID) }
+    var selectedAlbumId by remember(initialAlbumId) {
+        mutableStateOf(initialAlbumId.ifBlank { DeviceMediaRepository.ALL_ALBUMS_ID })
+    }
 
     val photos = remember { mutableStateListOf<DevicePhoto>() }
     val selectedOrder = remember { mutableStateListOf<Long>() }
@@ -249,8 +269,17 @@ fun GalleryPickerScreen(
 
     fun loadAllMedia() {
         scope.launch {
-            albums = mediaRepository.loadAlbums()
-            loadAlbum(selectedAlbumId)
+            val loadedAlbums = mediaRepository.loadAlbums()
+            albums = loadedAlbums
+            val validAlbumId = if (loadedAlbums.any { it.id == selectedAlbumId }) {
+                selectedAlbumId
+            } else {
+                DeviceMediaRepository.ALL_ALBUMS_ID
+            }
+            if (validAlbumId != selectedAlbumId) {
+                onAlbumSelected(validAlbumId)
+            }
+            loadAlbum(validAlbumId)
         }
     }
 
@@ -280,6 +309,7 @@ fun GalleryPickerScreen(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         accessLevel = MediaPermissions.accessLevel(context)
+        hasVideoAccess = MediaPermissions.hasVideoAccess(context)
         if (accessLevel != MediaAccessLevel.NONE) {
             loadAllMedia()
         }
@@ -287,6 +317,7 @@ fun GalleryPickerScreen(
 
     LaunchedEffect(Unit) {
         accessLevel = MediaPermissions.accessLevel(context)
+        hasVideoAccess = MediaPermissions.hasVideoAccess(context)
         if (accessLevel != MediaAccessLevel.NONE) {
             loadAllMedia()
         }
@@ -318,7 +349,7 @@ fun GalleryPickerScreen(
                 TopAppBar(
                     title = {
                         Column {
-                            Text("Select Photos", fontWeight = FontWeight.Bold)
+                            Text("Select Media", fontWeight = FontWeight.Bold)
                             if (selectedOrder.isNotEmpty()) {
                                 Text(
                                     "${selectedOrder.size} selected",
@@ -360,9 +391,16 @@ fun GalleryPickerScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             val totalBytes = selectedOrder.sumOf { photoById[it]?.size ?: 0L }
+                            val videoCount = selectedOrder.count { photoById[it]?.isVideo == true }
+                            val photoCount = selectedOrder.size - videoCount
+                            val countSummary = when {
+                                videoCount > 0 && photoCount > 0 -> "$photoCount photo(s), $videoCount video(s)"
+                                videoCount > 0 -> "$videoCount video(s)"
+                                else -> "$photoCount photo(s)"
+                            }
                             Column {
                                 Text(
-                                    "${selectedOrder.size} photo(s)",
+                                    countSummary,
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                 )
@@ -403,16 +441,16 @@ fun GalleryPickerScreen(
                 if (accessLevel == MediaAccessLevel.NONE) {
                     EmptyStateView(
                         icon = Icons.Outlined.PhotoLibrary,
-                        title = "Allow access to photos",
-                        subtitle = "Photo Vault reads original photos directly from your device without modifying or compressing them.",
-                        actionLabel = "Grant photo access",
+                        title = "Allow access to photos & videos",
+                        subtitle = "Photo Vault reads original photos and videos directly from your device without modifying or compressing them.",
+                        actionLabel = "Grant media access",
                         onAction = { permissionLauncher.launch(MediaPermissions.requiredRequestPermissions()) },
                         modifier = Modifier.fillMaxSize(),
                     )
                     return@Column
                 }
 
-                if (accessLevel == MediaAccessLevel.LIMITED) {
+                if (accessLevel == MediaAccessLevel.LIMITED || !hasVideoAccess) {
                     Surface(
                         color = PhotoVaultTheme.extendedColors.warningContainer,
                         contentColor = PhotoVaultTheme.extendedColors.onWarningContainer,
@@ -424,14 +462,18 @@ fun GalleryPickerScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                "Limited photo access granted",
+                                text = if (accessLevel == MediaAccessLevel.LIMITED) {
+                                    "Limited media access granted"
+                                } else {
+                                    "Allow video access to show videos"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 modifier = Modifier.weight(1f),
                             )
                             TextButton(
                                 onClick = { permissionLauncher.launch(MediaPermissions.requiredRequestPermissions()) },
                             ) {
-                                Text("Manage access")
+                                Text(if (accessLevel == MediaAccessLevel.LIMITED) "Manage access" else "Allow")
                             }
                         }
                     }
@@ -497,7 +539,10 @@ fun GalleryPickerScreen(
                                         },
                                         onClick = {
                                             albumMenuExpanded = false
-                                            if (album.id != selectedAlbumId) loadAlbum(album.id)
+                                            if (album.id != selectedAlbumId) {
+                                                onAlbumSelected(album.id)
+                                                loadAlbum(album.id)
+                                            }
                                         },
                                         contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding,
                                     )
@@ -582,8 +627,8 @@ fun GalleryPickerScreen(
                     photos.isEmpty() -> {
                         EmptyStateView(
                             icon = Icons.Outlined.Collections,
-                            title = "No photos in this album",
-                            subtitle = "Choose another album or grant access to more photos.",
+                            title = "No media in this album",
+                            subtitle = "Choose another album or grant access to more photos and videos.",
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -722,6 +767,33 @@ private fun GalleryPhotoTile(
             }
         }
 
+        // Video badge with duration (bottom-left)
+        if (photo.isVideo) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(4.dp)
+                    .clip(MaterialTheme.shapes.extraSmall)
+                    .background(Color.Black.copy(alpha = 0.6f))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Video",
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp),
+                )
+                Text(
+                    text = formatVideoDuration(photo.durationMs),
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                )
+            }
+        }
+
         // Preview expand button (bottom-right)
         Box(
             modifier = Modifier
@@ -751,6 +823,7 @@ private fun PhotoLightboxOverlay(
     onToggleSelect: (Long) -> Unit,
     onClose: () -> Unit,
 ) {
+    val context = LocalContext.current
     val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { photos.size })
     val currentPhoto = photos[pagerState.currentPage]
     val selectedNum = selectedOrder.indexOf(currentPhoto.id).takeIf { it >= 0 }?.plus(1)
@@ -800,6 +873,30 @@ private fun PhotoLightboxOverlay(
                             translationY = offsetY
                         },
                 )
+                if (photo.isVideo) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.6f))
+                            .border(2.dp, Color.White, CircleShape)
+                            .clickable {
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(photo.uri, photo.mimeType.ifBlank { "video/*" })
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                runCatching { context.startActivity(intent) }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Play video",
+                            tint = Color.White,
+                            modifier = Modifier.size(36.dp),
+                        )
+                    }
+                }
             }
         }
 
@@ -862,6 +959,7 @@ private fun PhotoLightboxOverlay(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = "${UploadPolicy.formatBytes(currentPhoto.size)}" +
+                    (if (currentPhoto.isVideo && currentPhoto.durationMs > 0L) " • ${formatVideoDuration(currentPhoto.durationMs)}" else "") +
                     (if (currentPhoto.width > 0 && currentPhoto.height > 0) " • ${currentPhoto.width}×${currentPhoto.height}" else "") +
                     (if (currentPhoto.bucketName.isNotBlank()) " • ${currentPhoto.bucketName}" else ""),
                 color = Color.White.copy(alpha = 0.8f),

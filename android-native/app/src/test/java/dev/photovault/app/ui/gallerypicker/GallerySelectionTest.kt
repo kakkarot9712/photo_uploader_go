@@ -30,4 +30,13 @@ class GallerySelectionTest {
         assertEquals(emptyList<Long>(), findUnselectedBetweenIds(ordered, setOf(1L, 2L, 3L, 4L, 5L)))
         assertEquals(emptyList<Long>(), findUnselectedBetweenIds(listOf(1L, 2L), setOf(1L, 2L)))
     }
+
+    @Test
+    fun formatVideoDuration_formatsMinutesAndHours() {
+        assertEquals("0:00", formatVideoDuration(0L))
+        assertEquals("0:00", formatVideoDuration(-500L))
+        assertEquals("0:09", formatVideoDuration(9_400L))
+        assertEquals("1:05", formatVideoDuration(65_000L))
+        assertEquals("1:02:03", formatVideoDuration(3_723_000L))
+    }
 }

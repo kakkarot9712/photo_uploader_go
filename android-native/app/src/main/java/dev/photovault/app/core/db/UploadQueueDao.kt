@@ -26,8 +26,8 @@ interface UploadQueueDao {
     @Query("UPDATE upload_queue SET folder = :folder, hasCustomFolder = :hasCustom, updatedAt = :updatedAt WHERE id = :id AND state IN ('QUEUED', 'FAILED', 'CANCELLED')")
     suspend fun updateItemFolder(id: String, folder: String, hasCustom: Boolean, updatedAt: Long)
 
-    @Query("UPDATE upload_queue SET folder = :folder, updatedAt = :updatedAt WHERE hasCustomFolder = 0 AND state IN ('QUEUED', 'FAILED', 'CANCELLED')")
-    suspend fun applyDefaultFolder(folder: String, updatedAt: Long)
+    @Query("UPDATE upload_queue SET folder = :folder, updatedAt = :updatedAt WHERE hasCustomFolder = 0 AND state = 'QUEUED' AND folder != :folder")
+    suspend fun applyDefaultFolder(folder: String, updatedAt: Long): Int
 
     @Query("UPDATE upload_queue SET state = :state, bytesUploaded = :bytesUploaded, error = :error, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateStateAndProgress(id: String, state: String, bytesUploaded: Long, error: String?, updatedAt: Long)

@@ -3,6 +3,7 @@ package dev.photovault.app.media
 import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
+import android.database.Cursor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -28,6 +29,8 @@ data class DevicePhoto(
     val bucketName: String,
     val width: Int,
     val height: Int,
+    val isVideo: Boolean = false,
+    val durationMs: Long = 0L,
 )
 
 data class DevicePhotoPage(
@@ -40,19 +43,24 @@ class DeviceMediaRepository(
     private val context: Context,
 ) {
     suspend fun loadAlbums(): List<DeviceAlbum> = withContext(Dispatchers.IO) {
+        val includeImages = MediaPermissions.hasImageAccess(context)
+        val includeVideos = MediaPermissions.hasVideoAccess(context)
+        val mediaFilter = mediaTypeSelection(includeImages, includeVideos)
+            ?: return@withContext emptyList()
+
         val resolver = context.contentResolver
-        val collection = mediaCollectionUri()
+        val collection = filesCollectionUri()
         val projection = arrayOf(
-            MediaStore.Images.Media.BUCKET_ID,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Files.FileColumns.BUCKET_ID,
+            MediaStore.Files.FileColumns.BUCKET_DISPLAY_NAME,
         )
         val counts = LinkedHashMap<String, Pair<String, Int>>()
         var total = 0
 
-        val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
-        resolver.query(collection, projection, null, null, sortOrder)?.use { cursor ->
-            val bucketIdIdx = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
-            val bucketNameIdx = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+        val sortOrder = "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
+        resolver.query(collection, projection, mediaFilter, null, sortOrder)?.use { cursor ->
+            val bucketIdIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.BUCKET_ID)
+            val bucketNameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.BUCKET_DISPLAY_NAME)
             while (cursor.moveToNext()) {
                 val id = if (bucketIdIdx >= 0) cursor.getString(bucketIdIdx).orEmpty() else ""
                 val name = if (bucketNameIdx >= 0) cursor.getString(bucketNameIdx).orEmpty().ifBlank { "Other" } else "Other"
@@ -64,8 +72,13 @@ class DeviceMediaRepository(
             }
         }
 
+        val allLabel = when {
+            includeImages && includeVideos -> "All Media"
+            includeVideos -> "All Videos"
+            else -> "All Photos"
+        }
         val albums = ArrayList<DeviceAlbum>(counts.size + 1)
-        albums.add(DeviceAlbum(id = ALL_ALBUMS_ID, name = "All Photos", count = total))
+        albums.add(DeviceAlbum(id = ALL_ALBUMS_ID, name = allLabel, count = total))
         counts.entries
             .sortedByDescending { it.value.second }
             .forEach { (id, pair) ->
@@ -79,25 +92,19 @@ class DeviceMediaRepository(
         offset: Int = 0,
         limit: Int = PAGE_SIZE,
     ): DevicePhotoPage = withContext(Dispatchers.IO) {
+        val includeImages = MediaPermissions.hasImageAccess(context)
+        val includeVideos = MediaPermissions.hasVideoAccess(context)
+        val mediaFilter = mediaTypeSelection(includeImages, includeVideos)
+            ?: return@withContext DevicePhotoPage(emptyList(), hasMore = false, nextOffset = offset)
+
         val resolver = context.contentResolver
-        val collection = mediaCollectionUri()
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.MIME_TYPE,
-            MediaStore.Images.Media.SIZE,
-            MediaStore.Images.Media.DATE_ADDED,
-            MediaStore.Images.Media.DATE_MODIFIED,
-            MediaStore.Images.Media.BUCKET_ID,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Images.Media.WIDTH,
-            MediaStore.Images.Media.HEIGHT,
-        )
+        val collection = filesCollectionUri()
+        val projection = mediaProjection()
 
         val selection = if (albumId != ALL_ALBUMS_ID) {
-            "${MediaStore.Images.Media.BUCKET_ID} = ?"
+            "$mediaFilter AND ${MediaStore.Files.FileColumns.BUCKET_ID} = ?"
         } else {
-            null
+            mediaFilter
         }
         val selectionArgs = if (albumId != ALL_ALBUMS_ID) arrayOf(albumId) else null
 
@@ -108,35 +115,27 @@ class DeviceMediaRepository(
                 putInt(ContentResolver.QUERY_ARG_OFFSET, offset)
                 putStringArray(
                     ContentResolver.QUERY_ARG_SORT_COLUMNS,
-                    arrayOf(MediaStore.Images.Media.DATE_MODIFIED, MediaStore.Images.Media._ID),
+                    arrayOf(MediaStore.Files.FileColumns.DATE_MODIFIED, MediaStore.Files.FileColumns._ID),
                 )
                 putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
-                if (selection != null && selectionArgs != null) {
-                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                if (selectionArgs != null) {
                     putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
                 }
             }
             resolver.query(collection, projection, args, null)
         } else {
-            val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC, ${MediaStore.Images.Media._ID} DESC"
+            val sortOrder = "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC, ${MediaStore.Files.FileColumns._ID} DESC"
             resolver.query(collection, projection, selection, selectionArgs, sortOrder)
         }
 
         val items = ArrayList<DevicePhoto>(limit)
         var hasMore = false
+        val imageUri = imageCollectionUri()
+        val videoUri = videoCollectionUri()
 
         cursor?.use { c ->
-            val idIdx = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val nameIdx = c.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
-            val mimeIdx = c.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
-            val sizeIdx = c.getColumnIndex(MediaStore.Images.Media.SIZE)
-            val addedIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
-            val modIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
-            val bucketIdIdx = c.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
-            val bucketNameIdx = c.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-            val widthIdx = c.getColumnIndex(MediaStore.Images.Media.WIDTH)
-            val heightIdx = c.getColumnIndex(MediaStore.Images.Media.HEIGHT)
-
+            val cols = ColumnIndices.from(c)
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && offset > 0) {
                 if (!c.moveToPosition(offset - 1)) {
                     return@withContext DevicePhotoPage(emptyList(), hasMore = false, nextOffset = offset)
@@ -148,32 +147,7 @@ class DeviceMediaRepository(
                     hasMore = true
                     break
                 }
-                val id = c.getLong(idIdx)
-                val size = if (sizeIdx >= 0) c.getLong(sizeIdx) else 0L
-                val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty().ifBlank { "photo_$id.jpg" } else "photo_$id.jpg"
-                val mime = if (mimeIdx >= 0) c.getString(mimeIdx).orEmpty() else ""
-                val added = if (addedIdx >= 0) c.getLong(addedIdx) else 0L
-                val mod = if (modIdx >= 0) c.getLong(modIdx) else added
-                val bId = if (bucketIdIdx >= 0) c.getString(bucketIdIdx).orEmpty() else ""
-                val bName = if (bucketNameIdx >= 0) c.getString(bucketNameIdx).orEmpty() else ""
-                val w = if (widthIdx >= 0) c.getInt(widthIdx) else 0
-                val h = if (heightIdx >= 0) c.getInt(heightIdx) else 0
-                val uri = ContentUris.withAppendedId(collection, id)
-                items.add(
-                    DevicePhoto(
-                        id = id,
-                        uri = uri,
-                        filename = name,
-                        mimeType = mime,
-                        size = size,
-                        dateAddedSec = added,
-                        dateModifiedSec = mod,
-                        bucketId = bId,
-                        bucketName = bName,
-                        width = w,
-                        height = h,
-                    ),
-                )
+                items.add(readMediaRow(c, cols, imageUri, videoUri))
             }
         }
 
@@ -187,25 +161,19 @@ class DeviceMediaRepository(
     suspend fun loadAllPhotosInAlbum(
         albumId: String = ALL_ALBUMS_ID,
     ): List<DevicePhoto> = withContext(Dispatchers.IO) {
+        val includeImages = MediaPermissions.hasImageAccess(context)
+        val includeVideos = MediaPermissions.hasVideoAccess(context)
+        val mediaFilter = mediaTypeSelection(includeImages, includeVideos)
+            ?: return@withContext emptyList()
+
         val resolver = context.contentResolver
-        val collection = mediaCollectionUri()
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.MIME_TYPE,
-            MediaStore.Images.Media.SIZE,
-            MediaStore.Images.Media.DATE_ADDED,
-            MediaStore.Images.Media.DATE_MODIFIED,
-            MediaStore.Images.Media.BUCKET_ID,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Images.Media.WIDTH,
-            MediaStore.Images.Media.HEIGHT,
-        )
+        val collection = filesCollectionUri()
+        val projection = mediaProjection()
 
         val selection = if (albumId != ALL_ALBUMS_ID) {
-            "${MediaStore.Images.Media.BUCKET_ID} = ?"
+            "$mediaFilter AND ${MediaStore.Files.FileColumns.BUCKET_ID} = ?"
         } else {
-            null
+            mediaFilter
         }
         val selectionArgs = if (albumId != ALL_ALBUMS_ID) arrayOf(albumId) else null
 
@@ -213,71 +181,157 @@ class DeviceMediaRepository(
             val args = Bundle().apply {
                 putStringArray(
                     ContentResolver.QUERY_ARG_SORT_COLUMNS,
-                    arrayOf(MediaStore.Images.Media.DATE_MODIFIED, MediaStore.Images.Media._ID),
+                    arrayOf(MediaStore.Files.FileColumns.DATE_MODIFIED, MediaStore.Files.FileColumns._ID),
                 )
                 putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
-                if (selection != null && selectionArgs != null) {
-                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                if (selectionArgs != null) {
                     putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
                 }
             }
             resolver.query(collection, projection, args, null)
         } else {
-            val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC, ${MediaStore.Images.Media._ID} DESC"
+            val sortOrder = "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC, ${MediaStore.Files.FileColumns._ID} DESC"
             resolver.query(collection, projection, selection, selectionArgs, sortOrder)
         }
 
         val items = ArrayList<DevicePhoto>()
+        val imageUri = imageCollectionUri()
+        val videoUri = videoCollectionUri()
         cursor?.use { c ->
-            val idIdx = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val nameIdx = c.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
-            val mimeIdx = c.getColumnIndex(MediaStore.Images.Media.MIME_TYPE)
-            val sizeIdx = c.getColumnIndex(MediaStore.Images.Media.SIZE)
-            val addedIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
-            val modIdx = c.getColumnIndex(MediaStore.Images.Media.DATE_MODIFIED)
-            val bucketIdIdx = c.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
-            val bucketNameIdx = c.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-            val widthIdx = c.getColumnIndex(MediaStore.Images.Media.WIDTH)
-            val heightIdx = c.getColumnIndex(MediaStore.Images.Media.HEIGHT)
-
+            val cols = ColumnIndices.from(c)
             while (c.moveToNext()) {
-                val id = c.getLong(idIdx)
-                val size = if (sizeIdx >= 0) c.getLong(sizeIdx) else 0L
-                val name = if (nameIdx >= 0) c.getString(nameIdx).orEmpty().ifBlank { "photo_$id.jpg" } else "photo_$id.jpg"
-                val mime = if (mimeIdx >= 0) c.getString(mimeIdx).orEmpty() else ""
-                val added = if (addedIdx >= 0) c.getLong(addedIdx) else 0L
-                val mod = if (modIdx >= 0) c.getLong(modIdx) else added
-                val bId = if (bucketIdIdx >= 0) c.getString(bucketIdIdx).orEmpty() else ""
-                val bName = if (bucketNameIdx >= 0) c.getString(bucketNameIdx).orEmpty() else ""
-                val w = if (widthIdx >= 0) c.getInt(widthIdx) else 0
-                val h = if (heightIdx >= 0) c.getInt(heightIdx) else 0
-                val uri = ContentUris.withAppendedId(collection, id)
-                items.add(
-                    DevicePhoto(
-                        id = id,
-                        uri = uri,
-                        filename = name,
-                        mimeType = mime,
-                        size = size,
-                        dateAddedSec = added,
-                        dateModifiedSec = mod,
-                        bucketId = bId,
-                        bucketName = bName,
-                        width = w,
-                        height = h,
-                    ),
-                )
+                items.add(readMediaRow(c, cols, imageUri, videoUri))
             }
         }
 
         items
     }
 
-    private fun mediaCollectionUri(): Uri {
+    private fun readMediaRow(
+        c: Cursor,
+        cols: ColumnIndices,
+        imageUri: Uri,
+        videoUri: Uri,
+    ): DevicePhoto {
+        val id = c.getLong(cols.idIdx)
+        val mediaType = if (cols.mediaTypeIdx >= 0 && !c.isNull(cols.mediaTypeIdx)) {
+            c.getInt(cols.mediaTypeIdx)
+        } else {
+            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
+        }
+        val isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+        val size = if (cols.sizeIdx >= 0 && !c.isNull(cols.sizeIdx)) c.getLong(cols.sizeIdx) else 0L
+        val fallbackName = if (isVideo) "video_$id.mp4" else "photo_$id.jpg"
+        val name = if (cols.nameIdx >= 0) c.getString(cols.nameIdx).orEmpty().ifBlank { fallbackName } else fallbackName
+        val mime = if (cols.mimeIdx >= 0) c.getString(cols.mimeIdx).orEmpty() else ""
+        val added = if (cols.addedIdx >= 0 && !c.isNull(cols.addedIdx)) c.getLong(cols.addedIdx) else 0L
+        val mod = if (cols.modIdx >= 0 && !c.isNull(cols.modIdx)) c.getLong(cols.modIdx) else added
+        val bId = if (cols.bucketIdIdx >= 0) c.getString(cols.bucketIdIdx).orEmpty() else ""
+        val bName = if (cols.bucketNameIdx >= 0) c.getString(cols.bucketNameIdx).orEmpty() else ""
+        val w = if (cols.widthIdx >= 0 && !c.isNull(cols.widthIdx)) c.getInt(cols.widthIdx) else 0
+        val h = if (cols.heightIdx >= 0 && !c.isNull(cols.heightIdx)) c.getInt(cols.heightIdx) else 0
+        val duration = if (isVideo && cols.durationIdx >= 0 && !c.isNull(cols.durationIdx)) {
+            c.getLong(cols.durationIdx).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val uri = ContentUris.withAppendedId(if (isVideo) videoUri else imageUri, id)
+        return DevicePhoto(
+            id = id,
+            uri = uri,
+            filename = name,
+            mimeType = mime,
+            size = size,
+            dateAddedSec = added,
+            dateModifiedSec = mod,
+            bucketId = bId,
+            bucketName = bName,
+            width = w,
+            height = h,
+            isVideo = isVideo,
+            durationMs = duration,
+        )
+    }
+
+    private fun mediaProjection(): Array<String> = arrayOf(
+        MediaStore.Files.FileColumns._ID,
+        MediaStore.Files.FileColumns.MEDIA_TYPE,
+        MediaStore.Files.FileColumns.DISPLAY_NAME,
+        MediaStore.Files.FileColumns.MIME_TYPE,
+        MediaStore.Files.FileColumns.SIZE,
+        MediaStore.Files.FileColumns.DATE_ADDED,
+        MediaStore.Files.FileColumns.DATE_MODIFIED,
+        MediaStore.Files.FileColumns.BUCKET_ID,
+        MediaStore.Files.FileColumns.BUCKET_DISPLAY_NAME,
+        MediaStore.Files.FileColumns.WIDTH,
+        MediaStore.Files.FileColumns.HEIGHT,
+        MediaStore.Video.Media.DURATION,
+    )
+
+    private fun mediaTypeSelection(includeImages: Boolean, includeVideos: Boolean): String? = when {
+        includeImages && includeVideos ->
+            "${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE}, ${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO})"
+        includeImages ->
+            "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE}"
+        includeVideos ->
+            "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO}"
+        else -> null
+    }
+
+    private fun filesCollectionUri(): Uri {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Files.getContentUri("external")
+        }
+    }
+
+    private fun imageCollectionUri(): Uri {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         } else {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+    }
+
+    private fun videoCollectionUri(): Uri {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        } else {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+    }
+
+    private data class ColumnIndices(
+        val idIdx: Int,
+        val mediaTypeIdx: Int,
+        val nameIdx: Int,
+        val mimeIdx: Int,
+        val sizeIdx: Int,
+        val addedIdx: Int,
+        val modIdx: Int,
+        val bucketIdIdx: Int,
+        val bucketNameIdx: Int,
+        val widthIdx: Int,
+        val heightIdx: Int,
+        val durationIdx: Int,
+    ) {
+        companion object {
+            fun from(c: Cursor) = ColumnIndices(
+                idIdx = c.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID),
+                mediaTypeIdx = c.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE),
+                nameIdx = c.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME),
+                mimeIdx = c.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE),
+                sizeIdx = c.getColumnIndex(MediaStore.Files.FileColumns.SIZE),
+                addedIdx = c.getColumnIndex(MediaStore.Files.FileColumns.DATE_ADDED),
+                modIdx = c.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED),
+                bucketIdIdx = c.getColumnIndex(MediaStore.Files.FileColumns.BUCKET_ID),
+                bucketNameIdx = c.getColumnIndex(MediaStore.Files.FileColumns.BUCKET_DISPLAY_NAME),
+                widthIdx = c.getColumnIndex(MediaStore.Files.FileColumns.WIDTH),
+                heightIdx = c.getColumnIndex(MediaStore.Files.FileColumns.HEIGHT),
+                durationIdx = c.getColumnIndex(MediaStore.Video.Media.DURATION),
+            )
         }
     }
 

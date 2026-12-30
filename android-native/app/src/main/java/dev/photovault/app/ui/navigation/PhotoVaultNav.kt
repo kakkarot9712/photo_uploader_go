@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -42,6 +43,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.photovault.app.AppContainer
+import dev.photovault.app.media.DeviceMediaRepository
 import dev.photovault.app.ui.dashboard.DashboardScreen
 import dev.photovault.app.ui.gallerypicker.GalleryPickerScreen
 import dev.photovault.app.ui.photos.PhotosScreen
@@ -147,11 +149,22 @@ fun AuthenticatedAppScaffold(
                     )
                 }
                 composable(ROUTE_GALLERY_PICKER) {
+                    val initialAlbumId = remember {
+                        container.preferences.settings.value.lastGalleryAlbumId
+                            .ifBlank { DeviceMediaRepository.ALL_ALBUMS_ID }
+                    }
                     GalleryPickerScreen(
                         mediaRepository = container.deviceMediaRepository,
+                        initialAlbumId = initialAlbumId,
+                        onAlbumSelected = { albumId ->
+                            scope.launch {
+                                container.preferences.setLastGalleryAlbumId(albumId)
+                            }
+                        },
                         onBack = { navController.popBackStack() },
                         onConfirmSelection = { selected ->
                             scope.launch {
+                                container.preferences.ensureLoaded()
                                 val folder = container.preferences.settings.value.defaultUploadFolder
                                 val meta = container.metaRepository.meta.value
                                 container.uploadRepository.enqueueSelected(selected, folder, meta)

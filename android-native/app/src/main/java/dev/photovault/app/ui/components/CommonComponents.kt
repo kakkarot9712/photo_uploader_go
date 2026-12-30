@@ -188,6 +188,8 @@ fun FolderBrowserCard(
     onCreateFolder: (String) -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
+    queuedMismatchCount: Int = 0,
+    onApplyToQueued: (() -> Unit)? = null,
 ) {
     var showNewFolder by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
@@ -359,6 +361,28 @@ fun FolderBrowserCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+
+            if (queuedMismatchCount > 0 && onApplyToQueued != null) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Applies to new photos only.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onApplyToQueued) {
+                        Text(
+                            text = "Apply to $queuedMismatchCount queued",
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }

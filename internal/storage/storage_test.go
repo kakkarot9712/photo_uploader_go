@@ -110,6 +110,17 @@ func TestValidateMagicBytes(t *testing.T) {
 		{"image/heif", []byte("\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1"), true},
 		{"image/avif", []byte("\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif"), true},
 		{"image/png", []byte{0xFF, 0xD8, 0xFF}, false},
+		{"video/mp4", []byte("\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2mp41"), true},
+		{"video/mp4", []byte("not-an-mp4-video"), false},
+		{"video/quicktime", []byte("\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  "), true},
+		{"video/quicktime", []byte("\x00\x00\x00\x08moov\x00\x00\x00\x00"), true},
+		{"video/quicktime", []byte("not-a-mov"), false},
+		{"video/3gpp", []byte("\x00\x00\x00\x18ftyp3gp5\x00\x00\x00\x003gp5isom"), true},
+		{"video/webm", []byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42}, true},
+		{"video/x-matroska", []byte{0x1A, 0x45, 0xDF, 0xA3, 0x01, 0x00}, true},
+		{"video/webm", []byte("not-a-webm"), false},
+		{"video/x-msvideo", []byte("RIFF\x00\x00\x00\x00AVI LIST"), true},
+		{"video/x-msvideo", []byte("RIFF\x00\x00\x00\x00WEBP"), false},
 	}
 
 	for _, tc := range cases {

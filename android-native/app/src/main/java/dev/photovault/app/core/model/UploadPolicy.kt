@@ -16,6 +16,12 @@ object UploadPolicy {
         "image/gif",
         "image/avif",
         "image/tiff",
+        "video/mp4",
+        "video/quicktime",
+        "video/webm",
+        "video/x-matroska",
+        "video/3gpp",
+        "video/x-msvideo",
     )
 
     const val DEFAULT_MAX_FILE_BYTES = 100L * 1024L * 1024L
@@ -34,6 +40,14 @@ object UploadPolicy {
         ".avif" to "image/avif",
         ".tif" to "image/tiff",
         ".tiff" to "image/tiff",
+        ".mp4" to "video/mp4",
+        ".m4v" to "video/mp4",
+        ".mov" to "video/quicktime",
+        ".webm" to "video/webm",
+        ".mkv" to "video/x-matroska",
+        ".3gp" to "video/3gpp",
+        ".3gpp" to "video/3gpp",
+        ".avi" to "video/x-msvideo",
     )
 
     fun extensionOf(filename: String): String {

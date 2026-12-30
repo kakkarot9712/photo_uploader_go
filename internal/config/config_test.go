@@ -60,8 +60,11 @@ func TestLoadFromLookupValid(t *testing.T) {
 	if cfg.PresignedURLTTL != 10*time.Minute {
 		t.Fatalf("expected default presign TTL 10m, got %v", cfg.PresignedURLTTL)
 	}
-	if len(cfg.AllowedMIMETypes) != 8 {
-		t.Fatalf("expected 8 default MIME types, got %d", len(cfg.AllowedMIMETypes))
+	if len(cfg.AllowedMIMETypes) != len(DefaultAllowedMIMETypes) {
+		t.Fatalf("expected %d default MIME types, got %d", len(DefaultAllowedMIMETypes), len(cfg.AllowedMIMETypes))
+	}
+	if cfg.MaxUploadSizeMB != 100 {
+		t.Fatalf("expected default MAX_UPLOAD_SIZE_MB 100, got %d", cfg.MaxUploadSizeMB)
 	}
 	if got := cfg.R2Endpoint(); got != "https://abc123def456.r2.cloudflarestorage.com" {
 		t.Fatalf("unexpected R2 endpoint: %q", got)

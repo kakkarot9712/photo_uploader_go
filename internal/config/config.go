@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// DefaultAllowedMIMETypes is the default allow-list of supported image formats.
+// DefaultAllowedMIMETypes is the default allow-list of supported image and video formats.
 var DefaultAllowedMIMETypes = []string{
 	"image/jpeg",
 	"image/png",
@@ -24,6 +24,12 @@ var DefaultAllowedMIMETypes = []string{
 	"image/gif",
 	"image/avif",
 	"image/tiff",
+	"video/mp4",
+	"video/quicktime",
+	"video/webm",
+	"video/x-matroska",
+	"video/3gpp",
+	"video/x-msvideo",
 }
 
 // Config holds validated application configuration.

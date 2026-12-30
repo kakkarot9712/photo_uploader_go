@@ -45,6 +45,8 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,7 +69,10 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -87,6 +92,7 @@ import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.data.SelectedLocalPhoto
 import dev.photovault.app.ui.components.AlbumAssignSheet
 import dev.photovault.app.ui.components.BadgeTone
+import dev.photovault.app.ui.components.ConfirmDeleteDialog
 import dev.photovault.app.ui.components.EmptyStateView
 import dev.photovault.app.ui.components.FolderBrowserCard
 import dev.photovault.app.ui.components.StatusBadge
@@ -115,8 +121,15 @@ fun UploadScreen(
     var subfolders by remember { mutableStateOf<List<String>>(emptyList()) }
     var loadingFolders by remember { mutableStateOf(false) }
     var folderError by remember { mutableStateOf<String?>(null) }
-    val createdFolders = remember { mutableStateListOf<String>() }
+    val createdFolders = rememberSaveable(
+        saver = listSaver(
+            save = { it.toList() },
+            restore = { it.toMutableStateList() },
+        ),
+    ) { mutableStateListOf<String>() }
     var editingItem by remember { mutableStateOf<UploadQueueEntity?>(null) }
+    var showClearMenu by remember { mutableStateOf(false) }
+    var showClearAllDialog by remember { mutableStateOf(false) }
 
     val defaultFolder = settings.defaultUploadFolder
 
@@ -166,12 +179,18 @@ fun UploadScreen(
             val selected = withContext(Dispatchers.IO) {
                 uris.mapNotNull { readSelectedPhotoMeta(context.contentResolver, it) }
             }
-            val added = container.uploadRepository.enqueueSelected(selected, defaultFolder, meta)
+            container.preferences.ensureLoaded()
+            val liveDefaultFolder = container.preferences.settings.value.defaultUploadFolder
+            val liveMeta = container.metaRepository.meta.value
+            val added = container.uploadRepository.enqueueSelected(selected, liveDefaultFolder, liveMeta)
             snackbarHostState.showSnackbar("Added $added photo(s) to queue.")
         }
     }
 
     val queuedCount = remember(queue) { queue.count { it.state == UploadState.QUEUED } }
+    val queuedMismatchCount = remember(queue, defaultFolder) {
+        queue.count { it.state == UploadState.QUEUED && !it.hasCustomFolder && it.folder != defaultFolder }
+    }
     val activeCount = remember(queue) { queue.count { it.state in UploadState.ACTIVE } }
     val completedCount = remember(queue) { queue.count { it.state == UploadState.COMPLETED } }
     val failedCount = remember(queue) { queue.count { it.state in UploadState.RETRYABLE } }
@@ -211,9 +230,37 @@ fun UploadScreen(
                             contentDescription = if (galleryView) "List view" else "Gallery view",
                         )
                     }
-                    if (completedCount > 0 || failedCount > 0) {
-                        IconButton(onClick = { scope.launch { container.uploadRepository.clearFinished() } }) {
-                            Icon(Icons.Outlined.DeleteSweep, contentDescription = "Clear finished")
+                    if (queue.isNotEmpty()) {
+                        Box {
+                            IconButton(onClick = { showClearMenu = true }) {
+                                Icon(Icons.Outlined.DeleteSweep, contentDescription = "Clear queue options")
+                            }
+                            DropdownMenu(
+                                expanded = showClearMenu,
+                                onDismissRequest = { showClearMenu = false },
+                            ) {
+                                if (completedCount > 0 || failedCount > 0) {
+                                    DropdownMenuItem(
+                                        text = { Text("Clear finished") },
+                                        onClick = {
+                                            showClearMenu = false
+                                            scope.launch { container.uploadRepository.clearFinished() }
+                                        },
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "Clear all",
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    onClick = {
+                                        showClearMenu = false
+                                        showClearAllDialog = true
+                                    },
+                                )
+                            }
                         }
                     }
                 },
@@ -251,6 +298,19 @@ fun UploadScreen(
                         }
                     },
                     onRefresh = { refreshFolders(defaultFolder) },
+                    queuedMismatchCount = queuedMismatchCount,
+                    onApplyToQueued = {
+                        scope.launch {
+                            container.uploadRepository.applyFolderToQueued(defaultFolder)
+                                .onSuccess { updated ->
+                                    if (updated > 0) {
+                                        snackbarHostState.showSnackbar(
+                                            "Updated $updated queued photo(s) to ${UploadPolicy.folderDisplayLabel(defaultFolder)}.",
+                                        )
+                                    }
+                                }
+                        }
+                    },
                 )
 
                 // Picker buttons
@@ -405,6 +465,30 @@ fun UploadScreen(
             onResetToDefault = {
                 scope.launch {
                     container.uploadRepository.setItemFolder(item.id, null)
+                }
+            },
+        )
+    }
+
+    if (showClearAllDialog) {
+        val isActive = activeCount > 0 || workerRunning
+        ConfirmDeleteDialog(
+            title = "Clear upload queue?",
+            message = if (isActive) {
+                "This cancels active uploads and removes all ${queue.size} item(s) from the queue. Photos already verified in R2 will not be deleted."
+            } else {
+                "This removes all ${queue.size} item(s) from the upload queue. Photos already verified in R2 will not be deleted."
+            },
+            confirmLabel = "Clear all",
+            onDismiss = { showClearAllDialog = false },
+            onConfirm = {
+                showClearAllDialog = false
+                scope.launch {
+                    if (isActive) {
+                        container.uploadScheduler.cancelAll()
+                    }
+                    container.uploadRepository.clearAll()
+                    snackbarHostState.showSnackbar("Cleared upload queue.")
                 }
             },
         )

@@ -49,6 +49,9 @@ class UploadPolicyTest {
         assertEquals("image/jpeg", UploadPolicy.resolveMimeType("photo.jpg", "image/jpg"))
         assertEquals("image/png", UploadPolicy.resolveMimeType("shot.png", "image/png; charset=binary"))
         assertEquals("image/avif", UploadPolicy.resolveMimeType("pic.avif", null))
+        assertEquals("video/mp4", UploadPolicy.resolveMimeType("clip.MP4", ""))
+        assertEquals("video/quicktime", UploadPolicy.resolveMimeType("movie.mov", "application/octet-stream"))
+        assertEquals("video/webm", UploadPolicy.resolveMimeType("demo.webm", null))
     }
 
     @Test

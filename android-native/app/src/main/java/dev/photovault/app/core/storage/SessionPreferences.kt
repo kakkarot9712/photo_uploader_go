@@ -12,6 +12,7 @@ import dev.photovault.app.core.model.ThemeMode
 import dev.photovault.app.core.model.UploadPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +21,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 
 private val Context.photoVaultDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "photo_vault_prefs",
@@ -41,6 +44,7 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = true,
     val defaultUploadFolder: String = "",
+    val lastGalleryAlbumId: String = "",
 )
 
 /**
@@ -59,9 +63,11 @@ class SessionPreferences(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val DEFAULT_UPLOAD_FOLDER = stringPreferencesKey("default_upload_folder")
+        val LAST_GALLERY_ALBUM_ID = stringPreferencesKey("last_gallery_album_id")
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pendingSettingsEdits = AtomicInteger(0)
 
     private val _session = MutableStateFlow(StoredSession())
     val session: StateFlow<StoredSession> = _session.asStateFlow()
@@ -78,7 +84,9 @@ class SessionPreferences(private val context: Context) {
         scope.launch {
             context.photoVaultDataStore.data.collect { prefs ->
                 _session.value = decodeSession(prefs)
-                _settings.value = decodeSettings(prefs)
+                if (pendingSettingsEdits.get() == 0) {
+                    _settings.value = decodeSettings(prefs)
+                }
                 if (!_initialized.value) {
                     _initialized.value = true
                 }
@@ -90,7 +98,9 @@ class SessionPreferences(private val context: Context) {
         if (_initialized.value) return
         val prefs = context.photoVaultDataStore.data.first()
         _session.value = decodeSession(prefs)
-        _settings.value = decodeSettings(prefs)
+        if (pendingSettingsEdits.get() == 0) {
+            _settings.value = decodeSettings(prefs)
+        }
         _initialized.value = true
     }
 
@@ -131,50 +141,77 @@ class SessionPreferences(private val context: Context) {
         }
     }
 
+    private suspend fun updateSettings(
+        optimisticUpdate: (AppSettings) -> AppSettings,
+        persist: (androidx.datastore.preferences.core.MutablePreferences) -> Unit,
+    ) {
+        pendingSettingsEdits.incrementAndGet()
+        _settings.value = optimisticUpdate(_settings.value)
+        try {
+            val committed = withContext(NonCancellable) {
+                context.photoVaultDataStore.edit(persist)
+            }
+            if (pendingSettingsEdits.decrementAndGet() == 0) {
+                _settings.value = decodeSettings(committed)
+            }
+        } catch (e: Throwable) {
+            pendingSettingsEdits.decrementAndGet()
+            throw e
+        }
+    }
+
     suspend fun setServerBaseUrl(rawUrl: String) {
         val normalized = UploadPolicy.normalizeBaseUrl(rawUrl)
-        _settings.value = _settings.value.copy(serverBaseUrl = normalized)
-        context.photoVaultDataStore.edit { prefs ->
-            prefs[Keys.SERVER_BASE_URL] = normalized
-        }
+        updateSettings(
+            optimisticUpdate = { it.copy(serverBaseUrl = normalized) },
+            persist = { prefs -> prefs[Keys.SERVER_BASE_URL] = normalized },
+        )
     }
 
     suspend fun setImmichUrlOverride(rawUrl: String) {
         val sanitized = UploadPolicy.sanitizeDisplayUrl(rawUrl)
-        _settings.value = _settings.value.copy(immichUrlOverride = sanitized)
-        context.photoVaultDataStore.edit { prefs ->
-            prefs[Keys.IMMICH_URL_OVERRIDE] = sanitized
-        }
+        updateSettings(
+            optimisticUpdate = { it.copy(immichUrlOverride = sanitized) },
+            persist = { prefs -> prefs[Keys.IMMICH_URL_OVERRIDE] = sanitized },
+        )
     }
 
     suspend fun setUploadConcurrency(concurrency: Int) {
         val clamped = concurrency.coerceIn(1, 8)
-        _settings.value = _settings.value.copy(uploadConcurrency = clamped)
-        context.photoVaultDataStore.edit { prefs ->
-            prefs[Keys.UPLOAD_CONCURRENCY] = clamped
-        }
+        updateSettings(
+            optimisticUpdate = { it.copy(uploadConcurrency = clamped) },
+            persist = { prefs -> prefs[Keys.UPLOAD_CONCURRENCY] = clamped },
+        )
     }
 
     suspend fun setThemeMode(mode: ThemeMode) {
-        _settings.value = _settings.value.copy(themeMode = mode)
-        context.photoVaultDataStore.edit { prefs ->
-            prefs[Keys.THEME_MODE] = mode.name
-        }
+        updateSettings(
+            optimisticUpdate = { it.copy(themeMode = mode) },
+            persist = { prefs -> prefs[Keys.THEME_MODE] = mode.name },
+        )
     }
 
     suspend fun setDynamicColor(enabled: Boolean) {
-        _settings.value = _settings.value.copy(dynamicColor = enabled)
-        context.photoVaultDataStore.edit { prefs ->
-            prefs[Keys.DYNAMIC_COLOR] = enabled
-        }
+        updateSettings(
+            optimisticUpdate = { it.copy(dynamicColor = enabled) },
+            persist = { prefs -> prefs[Keys.DYNAMIC_COLOR] = enabled },
+        )
     }
 
     suspend fun setDefaultUploadFolder(folder: String) {
         val normalized = UploadPolicy.normalizeFolderPrefix(folder).getOrDefault("")
-        _settings.value = _settings.value.copy(defaultUploadFolder = normalized)
-        context.photoVaultDataStore.edit { prefs ->
-            prefs[Keys.DEFAULT_UPLOAD_FOLDER] = normalized
-        }
+        updateSettings(
+            optimisticUpdate = { it.copy(defaultUploadFolder = normalized) },
+            persist = { prefs -> prefs[Keys.DEFAULT_UPLOAD_FOLDER] = normalized },
+        )
+    }
+
+    suspend fun setLastGalleryAlbumId(albumId: String) {
+        val cleaned = albumId.trim()
+        updateSettings(
+            optimisticUpdate = { it.copy(lastGalleryAlbumId = cleaned) },
+            persist = { prefs -> prefs[Keys.LAST_GALLERY_ALBUM_ID] = cleaned },
+        )
     }
 
     private fun decodeSession(prefs: Preferences): StoredSession {
@@ -200,6 +237,7 @@ class SessionPreferences(private val context: Context) {
             themeMode = theme,
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: true,
             defaultUploadFolder = prefs[Keys.DEFAULT_UPLOAD_FOLDER].orEmpty(),
+            lastGalleryAlbumId = prefs[Keys.LAST_GALLERY_ALBUM_ID].orEmpty(),
         )
     }
 }

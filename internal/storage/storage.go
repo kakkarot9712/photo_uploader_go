@@ -1,5 +1,5 @@
 // Package storage defines the object storage interface, prefix isolation rules,
-// filename sanitization, safe photo ID encoding, and image magic-byte checks.
+// filename sanitization, safe photo ID encoding, and media magic-byte checks.
 package storage
 
 import (
@@ -26,8 +26,8 @@ var ErrInvalidKey = errors.New("invalid object key")
 // ErrInvalidFilename indicates a client-supplied filename failed validation.
 var ErrInvalidFilename = errors.New("invalid filename")
 
-// ErrInvalidSignature indicates the uploaded object's header bytes do not match its declared image format.
-var ErrInvalidSignature = errors.New("invalid image signature")
+// ErrInvalidSignature indicates the uploaded object's header bytes do not match its declared media format.
+var ErrInvalidSignature = errors.New("invalid media signature")
 
 // ObjectInfo holds metadata for a stored object.
 type ObjectInfo struct {
@@ -82,24 +82,36 @@ var (
 	unsafeFilenameChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 	multiDash           = regexp.MustCompile(`-+`)
 	allowedExtByMIME    = map[string][]string{
-		"image/jpeg": {".jpg", ".jpeg", ".jpe"},
-		"image/png":  {".png"},
-		"image/webp": {".webp"},
-		"image/heic": {".heic"},
-		"image/heif": {".heif", ".hif"},
-		"image/gif":  {".gif"},
-		"image/avif": {".avif"},
-		"image/tiff": {".tif", ".tiff"},
+		"image/jpeg":       {".jpg", ".jpeg", ".jpe"},
+		"image/png":        {".png"},
+		"image/webp":       {".webp"},
+		"image/heic":       {".heic"},
+		"image/heif":       {".heif", ".hif"},
+		"image/gif":        {".gif"},
+		"image/avif":       {".avif"},
+		"image/tiff":       {".tif", ".tiff"},
+		"video/mp4":        {".mp4", ".m4v"},
+		"video/quicktime":  {".mov"},
+		"video/webm":       {".webm"},
+		"video/x-matroska": {".mkv"},
+		"video/3gpp":       {".3gp", ".3gpp"},
+		"video/x-msvideo":  {".avi"},
 	}
 	defaultExtByMIME = map[string]string{
-		"image/jpeg": ".jpg",
-		"image/png":  ".png",
-		"image/webp": ".webp",
-		"image/heic": ".heic",
-		"image/heif": ".heif",
-		"image/gif":  ".gif",
-		"image/avif": ".avif",
-		"image/tiff": ".tiff",
+		"image/jpeg":       ".jpg",
+		"image/png":        ".png",
+		"image/webp":       ".webp",
+		"image/heic":       ".heic",
+		"image/heif":       ".heif",
+		"image/gif":        ".gif",
+		"image/avif":       ".avif",
+		"image/tiff":       ".tiff",
+		"video/mp4":        ".mp4",
+		"video/quicktime":  ".mov",
+		"video/webm":       ".webm",
+		"video/x-matroska": ".mkv",
+		"video/3gpp":       ".3gp",
+		"video/x-msvideo":  ".avi",
 	}
 )
 
@@ -318,7 +330,7 @@ func DecodePhotoID(prefix, photoID string) (string, error) {
 }
 
 // ValidateMagicBytes checks the leading bytes of an uploaded object against the expected
-// binary signature for the declared image MIME type.
+// binary signature for the declared image or video MIME type.
 func ValidateMagicBytes(mimeType string, head []byte) error {
 	mt := strings.ToLower(strings.TrimSpace(mimeType))
 	switch mt {
@@ -358,12 +370,51 @@ func ValidateMagicBytes(mimeType string, head []byte) error {
 			return nil
 		}
 		return fmt.Errorf("%w: expected AVIF ftyp brand", ErrInvalidSignature)
+	case "video/mp4":
+		if hasISOBMFFBrand(head, []string{"isom", "iso2", "iso3", "iso4", "iso5", "iso6", "mp41", "mp42", "mp71", "avc1", "M4V ", "M4VH", "M4VP", "dash", "f4v ", "qt  ", "MSNV", "3gp4", "3gp5", "3gp6", "3gp7", "3g2a"}) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected MP4 ftyp brand", ErrInvalidSignature)
+	case "video/quicktime":
+		if hasQuickTimeAtom(head) || hasISOBMFFBrand(head, []string{"qt  ", "isom", "mp42"}) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected QuickTime MOV header", ErrInvalidSignature)
+	case "video/3gpp":
+		if hasISOBMFFBrand(head, []string{"3gp4", "3gp5", "3gp6", "3gp7", "3gp8", "3gp9", "3g2a", "3g2b", "3g2c", "3gg6", "isom", "mp42"}) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected 3GP ftyp brand", ErrInvalidSignature)
+	case "video/webm", "video/x-matroska":
+		ebmlSig := []byte{0x1A, 0x45, 0xDF, 0xA3}
+		if len(head) >= len(ebmlSig) && bytes.Equal(head[:len(ebmlSig)], ebmlSig) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected EBML (WebM/MKV) header", ErrInvalidSignature)
+	case "video/x-msvideo":
+		if len(head) >= 12 && bytes.Equal(head[0:4], []byte("RIFF")) && bytes.Equal(head[8:12], []byte("AVI ")) {
+			return nil
+		}
+		return fmt.Errorf("%w: expected AVI header", ErrInvalidSignature)
 	default:
 		// Custom configured MIME type without a built-in signature checker.
 		if len(head) == 0 {
 			return fmt.Errorf("%w: empty object", ErrInvalidSignature)
 		}
 		return nil
+	}
+}
+
+func hasQuickTimeAtom(head []byte) bool {
+	if len(head) < 8 {
+		return false
+	}
+	atom := string(head[4:8])
+	switch atom {
+	case "moov", "wide", "mdat", "free", "skip":
+		return true
+	default:
+		return false
 	}
 }
 

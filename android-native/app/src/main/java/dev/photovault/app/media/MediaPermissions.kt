@@ -17,12 +17,14 @@ object MediaPermissions {
         return when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
                 Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
                 Manifest.permission.ACCESS_MEDIA_LOCATION,
             )
 
             Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU -> arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
                 Manifest.permission.ACCESS_MEDIA_LOCATION,
             )
 
@@ -40,17 +42,20 @@ object MediaPermissions {
     fun accessLevel(context: Context): MediaAccessLevel {
         return when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
-                val full = isGranted(context, Manifest.permission.READ_MEDIA_IMAGES)
+                val fullImages = isGranted(context, Manifest.permission.READ_MEDIA_IMAGES)
+                val fullVideos = isGranted(context, Manifest.permission.READ_MEDIA_VIDEO)
                 val selected = isGranted(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
                 when {
-                    full -> MediaAccessLevel.FULL
+                    fullImages || fullVideos -> MediaAccessLevel.FULL
                     selected -> MediaAccessLevel.LIMITED
                     else -> MediaAccessLevel.NONE
                 }
             }
 
             Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU -> {
-                if (isGranted(context, Manifest.permission.READ_MEDIA_IMAGES)) {
+                if (isGranted(context, Manifest.permission.READ_MEDIA_IMAGES) ||
+                    isGranted(context, Manifest.permission.READ_MEDIA_VIDEO)
+                ) {
                     MediaAccessLevel.FULL
                 } else {
                     MediaAccessLevel.NONE
@@ -64,6 +69,32 @@ object MediaPermissions {
                     MediaAccessLevel.NONE
                 }
             }
+        }
+    }
+
+    fun hasImageAccess(context: Context): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                isGranted(context, Manifest.permission.READ_MEDIA_IMAGES) ||
+                    isGranted(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU ->
+                isGranted(context, Manifest.permission.READ_MEDIA_IMAGES)
+
+            else -> isGranted(context, Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
+    fun hasVideoAccess(context: Context): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
+                isGranted(context, Manifest.permission.READ_MEDIA_VIDEO) ||
+                    isGranted(context, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+
+            Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU ->
+                isGranted(context, Manifest.permission.READ_MEDIA_VIDEO)
+
+            else -> isGranted(context, Manifest.permission.READ_EXTERNAL_STORAGE)
         }
     }
 
