@@ -26,7 +26,7 @@ export const DEFAULT_ALLOWED_MIMES = [
   'image/tiff',
 ];
 
-export const DEFAULT_MAX_FILE_BYTES = 100 * 1024 * 1024;
+export const DEFAULT_MAX_FILE_BYTES = 300 * 1024 * 1024;
 export const DEFAULT_MAX_BATCH_SIZE = 100;
 
 export function getExtension(filename: string): string {

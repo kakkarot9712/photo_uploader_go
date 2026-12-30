@@ -63,7 +63,7 @@ class UploadWorker(
             return Result.success()
         }
 
-        val meta = container.metaRepository.meta.value ?: container.metaRepository.refresh().getOrNull()
+        val meta = container.metaRepository.refresh().getOrNull() ?: container.metaRepository.meta.value
         val maxBatchSize = (meta?.maxBatchSize ?: UploadPolicy.DEFAULT_MAX_BATCH_SIZE).coerceIn(1, 200)
         val concurrency = prefs.settings.value.uploadConcurrency.coerceIn(1, 8)
         val totalCount = queued.size
@@ -71,51 +71,72 @@ class UploadWorker(
 
         setForegroundSafely(createForegroundInfo(0, totalCount, "Preparing $totalCount photo(s)…"))
 
+        // Pre-validate against live server limits so a single invalid/oversized file
+        // fails individually instead of aborting the rest of its upload batch.
+        val validQueued = ArrayList<UploadQueueEntity>(queued.size)
+        for (item in queued) {
+            val validation = UploadPolicy.validatePhotoFile(
+                filename = item.filename,
+                size = item.size,
+                reportedMime = item.mimeType,
+                meta = meta,
+            )
+            if (validation.valid) {
+                validQueued.add(item)
+            } else {
+                dao.updateStateAndProgress(
+                    item.id,
+                    UploadState.FAILED,
+                    0L,
+                    validation.error ?: "File failed upload validation.",
+                    System.currentTimeMillis(),
+                )
+                doneCount.incrementAndGet()
+            }
+        }
+        if (validQueued.isEmpty()) {
+            return Result.success()
+        }
+
         var anyNetworkFailure = false
 
         try {
-            val chunks = queued.chunked(maxBatchSize)
-            for (chunk in chunks) {
+            val chunks = validQueued.chunked(maxBatchSize)
+            for (initialChunk in chunks) {
                 if (isStopped) throw CancellationException("Worker stopped")
 
-                val activeIds = chunk.map { it.id }
+                var chunk = initialChunk
                 val now = System.currentTimeMillis()
-                activeIds.forEach { id ->
-                    dao.updateStateAndProgress(id, UploadState.PREPARING, 0L, null, now)
+                chunk.forEach { item ->
+                    dao.updateStateAndProgress(item.id, UploadState.PREPARING, 0L, null, now)
                 }
 
-                val createReq = chunk.map { item ->
-                    CreateFileRequest(
-                        filename = item.filename,
-                        contentType = item.mimeType,
-                        size = item.size,
-                        folder = item.folder.ifBlank { null },
-                    )
-                }
-
-                val batch = try {
-                    api.createUploadBatch(createReq)
-                } catch (e: ApiException) {
-                    if (e.isUnauthorized) {
-                        chunk.forEach {
-                            dao.updateStateAndProgress(it.id, UploadState.FAILED, 0L, "Session expired. Please sign in again.", System.currentTimeMillis())
-                        }
-                        return Result.failure()
+                val batchResult = createBatchSkippingInvalidItems(
+                    api = api,
+                    dao = dao,
+                    initialChunk = chunk,
+                    doneCount = doneCount,
+                )
+                val createdBatch = when (batchResult) {
+                    is BatchCreateResult.Unauthorized -> return Result.failure()
+                    is BatchCreateResult.Failed -> {
+                        if (batchResult.isNetworkError) anyNetworkFailure = true
+                        continue
                     }
-                    if (e.isNetworkError) anyNetworkFailure = true
-                    chunk.forEach {
-                        dao.updateStateAndProgress(it.id, UploadState.FAILED, 0L, e.message, System.currentTimeMillis())
+                    is BatchCreateResult.Empty -> continue
+                    is BatchCreateResult.Success -> {
+                        chunk = batchResult.remainingItems
+                        batchResult.response
                     }
-                    continue
                 }
 
                 val itemById = HashMap<String, UploadQueueEntity>(chunk.size)
                 val presignedByItemId = HashMap<String, PresignedFile>(chunk.size)
-                chunk.zip(batch.files).forEach { (item, presigned) ->
+                chunk.zip(createdBatch.files).forEach { (item, presigned) ->
                     val headersJson = json.encodeToString(presigned.headers)
                     dao.assignPresigned(
                         id = item.id,
-                        batchId = batch.batchId,
+                        batchId = createdBatch.batchId,
                         uploadId = presigned.uploadId,
                         objectKey = presigned.objectKey,
                         presignedUrl = presigned.uploadUrl,
@@ -125,7 +146,7 @@ class UploadWorker(
                         updatedAt = System.currentTimeMillis(),
                     )
                     itemById[item.id] = item.copy(
-                        batchId = batch.batchId,
+                        batchId = createdBatch.batchId,
                         uploadId = presigned.uploadId,
                         objectKey = presigned.objectKey,
                         presignedUrl = presigned.uploadUrl,
@@ -152,7 +173,7 @@ class UploadWorker(
                                 }
 
                                 val success = uploadSingleWithRefresh(
-                                    batchId = batch.batchId,
+                                    batchId = createdBatch.batchId,
                                     item = item,
                                     initialPresigned = initialPresigned,
                                     container = container,
@@ -196,7 +217,7 @@ class UploadWorker(
 
                 if (uploadedIds.isNotEmpty()) {
                     try {
-                        val completion = api.completeUploadBatch(batch.batchId, uploadedIds)
+                        val completion = api.completeUploadBatch(createdBatch.batchId, uploadedIds)
                         val syncErr = completion.gallerySyncError?.takeIf { it.isNotBlank() }
                         val statusByUploadId = completion.items.associateBy { it.uploadId }
                         for ((itemId, presigned) in presignedByItemId) {
@@ -252,6 +273,80 @@ class UploadWorker(
             dao.cancelAllActive(System.currentTimeMillis())
             return Result.success()
         }
+    }
+
+    private sealed interface BatchCreateResult {
+        data class Success(
+            val remainingItems: List<UploadQueueEntity>,
+            val response: dev.photovault.app.core.model.CreateBatchResponse,
+        ) : BatchCreateResult
+        data object Unauthorized : BatchCreateResult
+        data object Empty : BatchCreateResult
+        data class Failed(val isNetworkError: Boolean) : BatchCreateResult
+    }
+
+    private suspend fun createBatchSkippingInvalidItems(
+        api: dev.photovault.app.core.network.PhotoVaultApiClient,
+        dao: dev.photovault.app.core.db.UploadQueueDao,
+        initialChunk: List<UploadQueueEntity>,
+        doneCount: AtomicInteger,
+    ): BatchCreateResult {
+        val remaining = initialChunk.toMutableList()
+        while (remaining.isNotEmpty()) {
+            val createReq = remaining.map { item ->
+                CreateFileRequest(
+                    filename = item.filename,
+                    contentType = item.mimeType,
+                    size = item.size,
+                    folder = item.folder.ifBlank { null },
+                )
+            }
+            try {
+                return BatchCreateResult.Success(
+                    remainingItems = remaining.toList(),
+                    response = api.createUploadBatch(createReq),
+                )
+            } catch (e: ApiException) {
+                if (e.isUnauthorized) {
+                    remaining.forEach {
+                        dao.updateStateAndProgress(
+                            it.id,
+                            UploadState.FAILED,
+                            0L,
+                            "Session expired. Please sign in again.",
+                            System.currentTimeMillis(),
+                        )
+                    }
+                    return BatchCreateResult.Unauthorized
+                }
+                if (e.status == 400) {
+                    val parsed = parseBatchFileError(e.message)
+                    if (parsed != null && parsed.first in remaining.indices) {
+                        val badItem = remaining.removeAt(parsed.first)
+                        dao.updateStateAndProgress(
+                            badItem.id,
+                            UploadState.FAILED,
+                            0L,
+                            parsed.second,
+                            System.currentTimeMillis(),
+                        )
+                        doneCount.incrementAndGet()
+                        continue
+                    }
+                }
+                remaining.forEach {
+                    dao.updateStateAndProgress(
+                        it.id,
+                        UploadState.FAILED,
+                        0L,
+                        e.message,
+                        System.currentTimeMillis(),
+                    )
+                }
+                return BatchCreateResult.Failed(isNetworkError = e.isNetworkError)
+            }
+        }
+        return BatchCreateResult.Empty
     }
 
     private suspend fun uploadSingleWithRefresh(
@@ -443,6 +538,20 @@ class UploadWorker(
     companion object {
         const val NOTIFICATION_CHANNEL_ID = "photo_vault_uploads"
         const val NOTIFICATION_ID = 4102
+
+        private val BATCH_FILE_ERROR_REGEX = Regex("""^file\[(\d+)]:\s*(.+)$""")
+
+        /**
+         * Parses backend per-file validation errors formatted as `file[<i>]: <reason>`.
+         * Returns the offending item index and cleaned reason, or null if not a per-file error.
+         */
+        internal fun parseBatchFileError(message: String?): Pair<Int, String>? {
+            if (message.isNullOrBlank()) return null
+            val match = BATCH_FILE_ERROR_REGEX.matchEntire(message.trim()) ?: return null
+            val index = match.groupValues[1].toIntOrNull() ?: return null
+            val detail = match.groupValues[2].trim().ifEmpty { message.trim() }
+            return index to detail
+        }
 
         fun ensureNotificationChannel(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return

@@ -63,8 +63,8 @@ func TestLoadFromLookupValid(t *testing.T) {
 	if len(cfg.AllowedMIMETypes) != len(DefaultAllowedMIMETypes) {
 		t.Fatalf("expected %d default MIME types, got %d", len(DefaultAllowedMIMETypes), len(cfg.AllowedMIMETypes))
 	}
-	if cfg.MaxUploadSizeMB != 100 {
-		t.Fatalf("expected default MAX_UPLOAD_SIZE_MB 100, got %d", cfg.MaxUploadSizeMB)
+	if cfg.MaxUploadSizeMB != 300 {
+		t.Fatalf("expected default MAX_UPLOAD_SIZE_MB 300, got %d", cfg.MaxUploadSizeMB)
 	}
 	if got := cfg.R2Endpoint(); got != "https://abc123def456.r2.cloudflarestorage.com" {
 		t.Fatalf("unexpected R2 endpoint: %q", got)

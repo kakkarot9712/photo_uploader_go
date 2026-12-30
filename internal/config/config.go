@@ -281,7 +281,7 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		SessionTTL:        parseDuration("SESSION_TTL", 24*time.Hour),
 
 		PresignedURLTTL:      parseDuration("PRESIGNED_URL_TTL", 10*time.Minute),
-		MaxUploadSizeMB:      parseInt64("MAX_UPLOAD_SIZE_MB", 100),
+		MaxUploadSizeMB:      parseInt64("MAX_UPLOAD_SIZE_MB", 300),
 		MaxBatchSize:         parseInt("MAX_BATCH_SIZE", 100),
 		MaxStorageGB:         parseInt64("MAX_STORAGE_GB", 30),
 		StorageUsageCacheTTL: parseDuration("STORAGE_USAGE_CACHE_TTL", 5*time.Minute),

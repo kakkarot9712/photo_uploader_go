@@ -24,7 +24,7 @@ object UploadPolicy {
         "video/x-msvideo",
     )
 
-    const val DEFAULT_MAX_FILE_BYTES = 100L * 1024L * 1024L
+    const val DEFAULT_MAX_FILE_BYTES = 300L * 1024L * 1024L
     const val DEFAULT_MAX_BATCH_SIZE = 100
 
     private val EXT_TO_MIME = mapOf(
