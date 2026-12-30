@@ -220,11 +220,12 @@ class DeviceMediaRepository(
         } else {
             MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE
         }
-        val isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+        val mime = if (cols.mimeIdx >= 0) c.getString(cols.mimeIdx).orEmpty() else ""
+        val isVideo = mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO ||
+            mime.startsWith("video/", ignoreCase = true)
         val size = if (cols.sizeIdx >= 0 && !c.isNull(cols.sizeIdx)) c.getLong(cols.sizeIdx) else 0L
         val fallbackName = if (isVideo) "video_$id.mp4" else "photo_$id.jpg"
         val name = if (cols.nameIdx >= 0) c.getString(cols.nameIdx).orEmpty().ifBlank { fallbackName } else fallbackName
-        val mime = if (cols.mimeIdx >= 0) c.getString(cols.mimeIdx).orEmpty() else ""
         val added = if (cols.addedIdx >= 0 && !c.isNull(cols.addedIdx)) c.getLong(cols.addedIdx) else 0L
         val mod = if (cols.modIdx >= 0 && !c.isNull(cols.modIdx)) c.getLong(cols.modIdx) else added
         val bId = if (cols.bucketIdIdx >= 0) c.getString(cols.bucketIdIdx).orEmpty() else ""

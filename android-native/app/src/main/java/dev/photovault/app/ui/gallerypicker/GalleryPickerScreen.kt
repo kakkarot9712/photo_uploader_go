@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -767,28 +768,49 @@ private fun GalleryPhotoTile(
             }
         }
 
-        // Video badge with duration (bottom-left)
+        // Centered play indicator on video tiles so videos stand out immediately while scrolling
+        if (photo.isVideo) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .border(1.dp, Color.White.copy(alpha = 0.85f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Video",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+        }
+
+        // Video badge with icon + duration (bottom-left)
         if (photo.isVideo) {
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(4.dp)
                     .clip(MaterialTheme.shapes.extraSmall)
-                    .background(Color.Black.copy(alpha = 0.6f))
+                    .background(Color.Black.copy(alpha = 0.72f))
                     .padding(horizontal = 5.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.PlayArrow,
+                    imageVector = Icons.Rounded.Videocam,
                     contentDescription = "Video",
                     tint = Color.White,
                     modifier = Modifier.size(12.dp),
                 )
                 Text(
-                    text = formatVideoDuration(photo.durationMs),
+                    text = if (photo.durationMs > 0L) formatVideoDuration(photo.durationMs) else "VIDEO",
                     color = Color.White,
                     style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
             }
@@ -957,11 +979,14 @@ private fun PhotoLightboxOverlay(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(2.dp))
+            val isSelectedItem = selectedNum != null
             Text(
-                text = "${UploadPolicy.formatBytes(currentPhoto.size)}" +
+                text = (if (currentPhoto.isVideo) "Video • " else "Photo • ") +
+                    "${UploadPolicy.formatBytes(currentPhoto.size)}" +
                     (if (currentPhoto.isVideo && currentPhoto.durationMs > 0L) " • ${formatVideoDuration(currentPhoto.durationMs)}" else "") +
                     (if (currentPhoto.width > 0 && currentPhoto.height > 0) " • ${currentPhoto.width}×${currentPhoto.height}" else "") +
-                    (if (currentPhoto.bucketName.isNotBlank()) " • ${currentPhoto.bucketName}" else ""),
+                    (if (currentPhoto.bucketName.isNotBlank()) " • ${currentPhoto.bucketName}" else "") +
+                    (if (isSelectedItem) " • #$selectedNum" else ""),
                 color = Color.White.copy(alpha = 0.8f),
                 style = MaterialTheme.typography.bodySmall,
             )
