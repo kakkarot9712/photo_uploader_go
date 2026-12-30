@@ -52,7 +52,7 @@ class AppContainer(context: Context) {
     val metaRepository = MetaRepository(apiClient)
     val storageRepository = StorageRepository(apiClient)
     val gallerySyncRepository = GallerySyncRepository(apiClient)
-    val photosRepository = PhotosRepository(appContext, apiClient)
+    val photosRepository = PhotosRepository(apiClient, preferences)
     val uploadRepository = UploadRepository(database.uploadQueueDao(), preferences)
     val deviceMediaRepository = DeviceMediaRepository(appContext)
     val uploadScheduler = UploadScheduler(appContext)

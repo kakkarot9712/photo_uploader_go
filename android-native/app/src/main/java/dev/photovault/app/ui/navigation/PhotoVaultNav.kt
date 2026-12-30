@@ -12,11 +12,11 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Dashboard
-import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Dashboard
-import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -61,7 +61,7 @@ enum class AppTab(
 ) {
     DASHBOARD("dashboard", "Dashboard", Icons.Outlined.Dashboard, Icons.Rounded.Dashboard),
     UPLOAD("upload", "Upload", Icons.Outlined.CloudUpload, Icons.Rounded.CloudUpload),
-    PHOTOS("photos", "Photos", Icons.Outlined.PhotoLibrary, Icons.Rounded.PhotoLibrary),
+    PHOTOS("photos", "Folders", Icons.Outlined.Folder, Icons.Rounded.Folder),
     SETTINGS("settings", "Settings", Icons.Outlined.Settings, Icons.Rounded.Settings),
 }
 

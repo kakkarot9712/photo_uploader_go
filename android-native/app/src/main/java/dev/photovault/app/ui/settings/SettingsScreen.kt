@@ -130,8 +130,12 @@ fun SettingsScreen(
                                     return@Button
                                 }
                                 scope.launch {
+                                    val previousUrl = container.preferences.settings.value.serverBaseUrl
                                     container.preferences.setServerBaseUrl(norm)
                                     container.preferences.setImmichUrlOverride(immichUrl)
+                                    if (previousUrl.isNotBlank() && previousUrl != norm) {
+                                        container.photosRepository.clearCache()
+                                    }
                                     snackbarHostState.showSnackbar("Server settings saved.")
                                 }
                             },
@@ -282,6 +286,7 @@ fun SettingsScreen(
                             container.metaRepository.clear()
                             container.storageRepository.clear()
                             container.gallerySyncRepository.clear()
+                            container.photosRepository.clearCache()
                             container.authRepository.logout()
                         }
                     },

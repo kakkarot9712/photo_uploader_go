@@ -412,7 +412,7 @@ fun DashboardScreen(
                         ) {
                             Icon(Icons.Outlined.PhotoLibrary, contentDescription = null, modifier = Modifier.size(20.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Browse R2 Library")
+                            Text("Browse R2 Folders")
                         }
                     }
                 }

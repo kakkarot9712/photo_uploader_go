@@ -188,6 +188,7 @@ fun FolderBrowserCard(
     onCreateFolder: (String) -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
+    syncStatusText: String? = null,
     queuedMismatchCount: Int = 0,
     onApplyToQueued: (() -> Unit)? = null,
 ) {
@@ -220,7 +221,8 @@ fun FolderBrowserCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = UploadPolicy.folderDisplayLabel(currentFolder),
+                        text = UploadPolicy.folderDisplayLabel(currentFolder) +
+                            (if (!syncStatusText.isNullOrBlank()) " • $syncStatusText" else ""),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -234,7 +236,7 @@ fun FolderBrowserCard(
                     if (loading) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     } else {
-                        Icon(Icons.Outlined.Refresh, contentDescription = "Refresh folders")
+                        Icon(Icons.Outlined.Refresh, contentDescription = "Sync folders from R2")
                     }
                 }
             }

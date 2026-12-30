@@ -171,6 +171,23 @@ class PhotoVaultApiClientTest {
     }
 
     @Test
+    fun listFolders_sendsFoldersOnlyDelimiterAndLimit1000() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"photos":[],"folders":["trips/goa/"],"folder":"trips/","hasMore":false}"""),
+        )
+        val resp = client.listFolders(folder = "trips/")
+        assertEquals(listOf("trips/goa/"), resp.folders)
+        val recorded = server.takeRequest()
+        val path = recorded.path.orEmpty()
+        assertTrue(path.contains("limit=1000"))
+        assertTrue(path.contains("delimiter=true"))
+        assertTrue(path.contains("foldersOnly=true"))
+        assertTrue(path.contains("folder=trips%2F"))
+    }
+
+    @Test
     fun unauthorizedResponse_invokesCallbackAndParsesEnvelope() = runTest {
         server.enqueue(
             MockResponse()

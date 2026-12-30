@@ -10,6 +10,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.photovault.app.core.model.ThemeMode
 import dev.photovault.app.core.model.UploadPolicy
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -47,6 +49,14 @@ data class AppSettings(
     val lastGalleryAlbumId: String = "",
 )
 
+@Serializable
+data class FolderCacheState(
+    val folders: Set<String> = emptySet(),
+    val syncedParents: Set<String> = emptySet(),
+    val localCreatedFolders: Set<String> = emptySet(),
+    val lastSyncedAtMs: Long = 0L,
+)
+
 /**
  * Stores encrypted session credentials (via Android Keystore AES-GCM) and user settings
  * in Jetpack DataStore Preferences.
@@ -64,6 +74,12 @@ class SessionPreferences(private val context: Context) {
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val DEFAULT_UPLOAD_FOLDER = stringPreferencesKey("default_upload_folder")
         val LAST_GALLERY_ALBUM_ID = stringPreferencesKey("last_gallery_album_id")
+        val FOLDER_CACHE_JSON = stringPreferencesKey("folder_cache_json")
+    }
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -74,6 +90,9 @@ class SessionPreferences(private val context: Context) {
 
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _folderCache = MutableStateFlow(FolderCacheState())
+    val folderCache: StateFlow<FolderCacheState> = _folderCache.asStateFlow()
 
     private val _initialized = MutableStateFlow(false)
     val initialized: StateFlow<Boolean> = _initialized.asStateFlow()
@@ -87,6 +106,7 @@ class SessionPreferences(private val context: Context) {
                 if (pendingSettingsEdits.get() == 0) {
                     _settings.value = decodeSettings(prefs)
                 }
+                _folderCache.value = decodeFolderCache(prefs)
                 if (!_initialized.value) {
                     _initialized.value = true
                 }
@@ -101,6 +121,7 @@ class SessionPreferences(private val context: Context) {
         if (pendingSettingsEdits.get() == 0) {
             _settings.value = decodeSettings(prefs)
         }
+        _folderCache.value = decodeFolderCache(prefs)
         _initialized.value = true
     }
 
@@ -212,6 +233,33 @@ class SessionPreferences(private val context: Context) {
             optimisticUpdate = { it.copy(lastGalleryAlbumId = cleaned) },
             persist = { prefs -> prefs[Keys.LAST_GALLERY_ALBUM_ID] = cleaned },
         )
+    }
+
+    suspend fun setFolderCache(state: FolderCacheState) {
+        _folderCache.value = state
+        val encoded = json.encodeToString(FolderCacheState.serializer(), state)
+        withContext(NonCancellable) {
+            context.photoVaultDataStore.edit { prefs ->
+                prefs[Keys.FOLDER_CACHE_JSON] = encoded
+            }
+        }
+    }
+
+    suspend fun clearFolderCache() {
+        _folderCache.value = FolderCacheState()
+        withContext(NonCancellable) {
+            context.photoVaultDataStore.edit { prefs ->
+                prefs.remove(Keys.FOLDER_CACHE_JSON)
+            }
+        }
+    }
+
+    private fun decodeFolderCache(prefs: Preferences): FolderCacheState {
+        val raw = prefs[Keys.FOLDER_CACHE_JSON].orEmpty()
+        if (raw.isBlank()) return FolderCacheState()
+        return runCatching {
+            json.decodeFromString(FolderCacheState.serializer(), raw)
+        }.getOrDefault(FolderCacheState())
     }
 
     private fun decodeSession(prefs: Preferences): StoredSession {

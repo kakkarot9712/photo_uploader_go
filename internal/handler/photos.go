@@ -57,13 +57,13 @@ type listPhotosResponse struct {
 	HasMore               bool        `json:"hasMore"`
 }
 
-// List handles GET /api/v1/photos?limit=50&cursor=<token>&folder=<rel>&delimiter=true&q=<query>.
+// List handles GET /api/v1/photos?limit=50&cursor=<token>&folder=<rel>&delimiter=true&foldersOnly=true&q=<query>.
 func (h *PhotoHandler) List(w http.ResponseWriter, r *http.Request) {
 	limit := int32(50)
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 200 {
-			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be an integer between 1 and 200")
+		if err != nil || n < 1 || n > 1000 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be an integer between 1 and 1000")
 			return
 		}
 		limit = int32(n)
@@ -71,6 +71,10 @@ func (h *PhotoHandler) List(w http.ResponseWriter, r *http.Request) {
 	cursor := r.URL.Query().Get("cursor")
 	rawFolder := r.URL.Query().Get("folder")
 	useDelimiter := r.URL.Query().Get("delimiter") == "true"
+	foldersOnly := r.URL.Query().Get("foldersOnly") == "true"
+	if foldersOnly {
+		useDelimiter = true
+	}
 	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 
 	normFolder, err := storage.NormalizeRelativePrefix(rawFolder)
@@ -87,17 +91,39 @@ func (h *PhotoHandler) List(w http.ResponseWriter, r *http.Request) {
 		return h.objectStore.ListObjects(r.Context(), tok, maxKeys)
 	}
 
-	if query == "" {
+	if foldersOnly || query == "" {
 		page, err := listOnce(cursor, limit, useDelimiter)
 		if err != nil {
 			h.logger.Error("list photos failed", slog.String("error", err.Error()))
 			writeError(w, http.StatusInternalServerError, "internal_error", "failed to list photos")
 			return
 		}
-		photos := h.toPhotoViews(page.Objects, normFolder, hasPrefixLister)
+		photos := []photoView{}
+		if !foldersOnly {
+			photos = h.toPhotoViews(page.Objects, normFolder, hasPrefixLister)
+		}
+		folders := page.CommonPrefixes
+		if foldersOnly && !hasPrefixLister {
+			seen := make(map[string]struct{})
+			folders = nil
+			for _, obj := range page.Objects {
+				rel := strings.TrimPrefix(obj.Key, h.objectStore.Prefix())
+				if normFolder != "" && !strings.HasPrefix(rel, normFolder) {
+					continue
+				}
+				sub := strings.TrimPrefix(rel, normFolder)
+				if idx := strings.IndexByte(sub, '/'); idx > 0 {
+					f := normFolder + sub[:idx+1]
+					if _, ok := seen[f]; !ok {
+						seen[f] = struct{}{}
+						folders = append(folders, f)
+					}
+				}
+			}
+		}
 		writeJSON(w, http.StatusOK, listPhotosResponse{
 			Photos:                photos,
-			Folders:               page.CommonPrefixes,
+			Folders:               folders,
 			Folder:                normFolder,
 			NextContinuationToken: page.NextContinuationToken,
 			HasMore:               page.IsTruncated,

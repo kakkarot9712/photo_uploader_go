@@ -150,17 +150,31 @@ class PhotoVaultApiClient(
         cursor: String? = null,
         folder: String? = null,
         delimiter: Boolean = false,
+        foldersOnly: Boolean = false,
         query: String? = null,
     ): ListPhotosResponse {
         val params = ArrayList<String>()
-        params.add("limit=${limit.coerceIn(1, 200)}")
+        params.add("limit=${limit.coerceIn(1, 1000)}")
         if (!cursor.isNullOrBlank()) params.add("cursor=${enc(cursor)}")
         if (!folder.isNullOrBlank()) params.add("folder=${enc(folder)}")
         if (delimiter) params.add("delimiter=true")
+        if (foldersOnly) params.add("foldersOnly=true")
         if (!query.isNullOrBlank()) params.add("q=${enc(query.trim())}")
         val path = "/api/v1/photos?${params.joinToString("&")}"
         return request("GET", path, ListPhotosResponse.serializer())
     }
+
+    suspend fun listFolders(
+        limit: Int = 1000,
+        cursor: String? = null,
+        folder: String? = null,
+    ): ListPhotosResponse = listPhotos(
+        limit = limit,
+        cursor = cursor,
+        folder = folder,
+        delimiter = true,
+        foldersOnly = true,
+    )
 
     suspend fun getPhoto(photoId: String): PhotoView =
         request("GET", "/api/v1/photos/${enc(photoId)}", PhotoView.serializer())

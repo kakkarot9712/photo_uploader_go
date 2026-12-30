@@ -75,19 +75,40 @@ func (f *fakeStorage) GetObjectRange(_ context.Context, key string, start, end i
 }
 
 func (f *fakeStorage) ListObjects(_ context.Context, cursor string, maxKeys int32) (*storage.ListPage, error) {
+	return f.ListPrefix(context.Background(), "", cursor, maxKeys, false)
+}
+
+func (f *fakeStorage) ListPrefix(_ context.Context, relPrefix, cursor string, maxKeys int32, useDelimiter bool) (*storage.ListPage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	fullPrefix := f.prefix + relPrefix
 	var objs []storage.ObjectInfo
+	seen := make(map[string]struct{})
+	var folders []string
 	for k, v := range f.objects {
+		if fullPrefix != "" && !strings.HasPrefix(k, fullPrefix) {
+			continue
+		}
 		if cursor != "" && k <= cursor {
 			continue
 		}
+		if useDelimiter {
+			rest := strings.TrimPrefix(k, fullPrefix)
+			if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+				folder := relPrefix + rest[:idx+1]
+				if _, ok := seen[folder]; !ok {
+					seen[folder] = struct{}{}
+					folders = append(folders, folder)
+				}
+				continue
+			}
+		}
 		objs = append(objs, storage.ObjectInfo{Key: k, Size: int64(len(v)), ETag: "etag"})
 		if int32(len(objs)) >= maxKeys {
-			return &storage.ListPage{Objects: objs, NextContinuationToken: k, IsTruncated: true}, nil
+			return &storage.ListPage{Objects: objs, CommonPrefixes: folders, NextContinuationToken: k, IsTruncated: true}, nil
 		}
 	}
-	return &storage.ListPage{Objects: objs}, nil
+	return &storage.ListPage{Objects: objs, CommonPrefixes: folders}, nil
 }
 
 func (f *fakeStorage) DeleteObject(_ context.Context, key string) error {
@@ -266,6 +287,37 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	if len(listResp.Photos) != 1 || listResp.Photos[0].Key != "galleries/personal/manual/existing.jpg" {
 		t.Fatalf("expected manually uploaded photo to be listed, got %+v", listResp.Photos)
 	}
+
+	// Folders-only mode with limit=1000 returns only folders and omits photos.
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/photos?limit=1000&foldersOnly=true", nil)
+	req.Header.Set("Authorization", authHeader)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("foldersOnly list failed: %d err=%v", resp.StatusCode, err)
+	}
+	var folderResp struct {
+		Photos  []json.RawMessage `json:"photos"`
+		Folders []string          `json:"folders"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&folderResp); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if len(folderResp.Photos) != 0 {
+		t.Fatalf("expected empty photos in foldersOnly mode, got %d", len(folderResp.Photos))
+	}
+	if len(folderResp.Folders) != 1 || folderResp.Folders[0] != "manual/" {
+		t.Fatalf("expected folders [manual/], got %+v", folderResp.Folders)
+	}
+
+	// limit > 1000 is rejected.
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/photos?limit=1001", nil)
+	req.Header.Set("Authorization", authHeader)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for limit=1001, got %d err=%v", resp.StatusCode, err)
+	}
+	_ = resp.Body.Close()
 
 	// Presigned download works.
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/photos/"+listResp.Photos[0].PhotoID+"/download", nil)

@@ -66,14 +66,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.listSaver
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.toMutableStateList
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -91,7 +87,9 @@ import dev.photovault.app.AppContainer
 import dev.photovault.app.core.db.UploadQueueEntity
 import dev.photovault.app.core.db.UploadState
 import dev.photovault.app.core.model.UploadPolicy
+import dev.photovault.app.data.FolderCacheLogic
 import dev.photovault.app.data.SelectedLocalPhoto
+import java.time.Instant
 import dev.photovault.app.ui.components.AlbumAssignSheet
 import dev.photovault.app.ui.components.BadgeTone
 import dev.photovault.app.ui.components.ConfirmDeleteDialog
@@ -115,46 +113,57 @@ fun UploadScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by container.preferences.settings.collectAsState()
+    val folderCache by container.photosRepository.folderCache.collectAsState()
     val meta by container.metaRepository.meta.collectAsState()
     val queue by container.uploadRepository.queue.collectAsState(initial = emptyList())
     val workerRunning by container.uploadScheduler.isUploading.collectAsState(initial = false)
 
     var galleryView by remember { mutableStateOf(false) }
-    var subfolders by remember { mutableStateOf<List<String>>(emptyList()) }
     var loadingFolders by remember { mutableStateOf(false) }
     var folderError by remember { mutableStateOf<String?>(null) }
-    val createdFolders = rememberSaveable(
-        saver = listSaver(
-            save = { it.toList() },
-            restore = { it.toMutableStateList() },
-        ),
-    ) { mutableStateListOf<String>() }
     var editingItem by remember { mutableStateOf<UploadQueueEntity?>(null) }
     var showClearMenu by remember { mutableStateOf(false) }
     var showClearAllDialog by remember { mutableStateOf(false) }
 
     val defaultFolder = settings.defaultUploadFolder
+    val subfolders = remember(folderCache.folders, defaultFolder) {
+        FolderCacheLogic.directChildren(defaultFolder, folderCache.folders)
+    }
+    val syncStatusText = remember(folderCache.lastSyncedAtMs, folderCache.syncedParents, defaultFolder) {
+        when {
+            folderCache.lastSyncedAtMs > 0L -> {
+                "Synced ${UploadPolicy.formatRelativeTime(Instant.ofEpochMilli(folderCache.lastSyncedAtMs).toString())}"
+            }
+            FolderCacheLogic.isParentSynced(folderCache, defaultFolder) -> "Cached locally"
+            else -> "Not synced yet"
+        }
+    }
 
-    fun refreshFolders(parent: String = defaultFolder) {
-        loadingFolders = true
+    fun syncFolders(parent: String = defaultFolder, forceRefresh: Boolean = false) {
+        if (loadingFolders) return
         folderError = null
         scope.launch {
-            container.photosRepository.listFolders(parent)
-                .onSuccess { remote ->
-                    val merged = (remote + createdFolders.filter { it.startsWith(parent) && it != parent })
-                        .distinct()
-                        .sorted()
-                    subfolders = merged
+            container.preferences.ensureLoaded()
+            val alreadyCached = FolderCacheLogic.isParentSynced(container.photosRepository.folderCache.value, parent)
+            if (!forceRefresh && alreadyCached) {
+                return@launch
+            }
+            loadingFolders = true
+            container.photosRepository.syncFolders(parent, forceRefresh = forceRefresh)
+                .onSuccess { synced ->
+                    if (forceRefresh) {
+                        snackbarHostState.showSnackbar("Synced ${synced.size} folder(s) from R2.")
+                    }
                 }
                 .onFailure { err ->
-                    folderError = err.message ?: "Unable to list R2 folders."
+                    folderError = err.message ?: "Unable to sync R2 folders."
                 }
             loadingFolders = false
         }
     }
 
     LaunchedEffect(defaultFolder) {
-        refreshFolders(defaultFolder)
+        syncFolders(defaultFolder, forceRefresh = false)
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -197,8 +206,8 @@ fun UploadScreen(
     val completedCount = remember(queue) { queue.count { it.state == UploadState.COMPLETED } }
     val failedCount = remember(queue) { queue.count { it.state in UploadState.RETRYABLE } }
 
-    val folderSuggestions = remember(subfolders, createdFolders.size, queue, defaultFolder) {
-        (listOf(defaultFolder) + subfolders + createdFolders + queue.map { it.folder })
+    val folderSuggestions = remember(folderCache.folders, queue, defaultFolder) {
+        (listOf(defaultFolder) + folderCache.folders + queue.map { it.folder })
             .map { it.trimEnd('/') }
             .filter { it.isNotBlank() }
             .distinct()
@@ -287,19 +296,20 @@ fun UploadScreen(
                     subfolders = subfolders,
                     loading = loadingFolders,
                     error = folderError,
+                    syncStatusText = syncStatusText,
                     onSelectFolder = { folder ->
                         scope.launch {
                             container.uploadRepository.setDefaultFolder(folder)
                         }
                     },
                     onCreateFolder = { normalized ->
-                        if (normalized !in createdFolders) createdFolders.add(normalized)
                         scope.launch {
+                            container.photosRepository.addLocalFolder(normalized)
                             container.uploadRepository.setDefaultFolder(normalized)
                             snackbarHostState.showSnackbar("Destination set to ${normalized.trimEnd('/')}")
                         }
                     },
-                    onRefresh = { refreshFolders(defaultFolder) },
+                    onRefresh = { syncFolders(defaultFolder, forceRefresh = true) },
                     queuedMismatchCount = queuedMismatchCount,
                     onApplyToQueued = {
                         scope.launch {
@@ -459,8 +469,10 @@ fun UploadScreen(
             suggestions = folderSuggestions,
             onDismiss = { editingItem = null },
             onApply = { folder ->
-                if (folder.isNotBlank() && folder !in createdFolders) createdFolders.add(folder)
                 scope.launch {
+                    if (folder.isNotBlank()) {
+                        container.photosRepository.addLocalFolder(folder)
+                    }
                     container.uploadRepository.setItemFolder(item.id, folder)
                 }
             },
