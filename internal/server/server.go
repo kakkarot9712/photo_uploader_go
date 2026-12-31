@@ -48,6 +48,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	// Upload management (authenticated + CSRF on state-changing routes)
 	mux.Handle("POST /api/v1/uploads/batches", requireAuth(http.HandlerFunc(deps.Uploads.CreateBatch)))
 	mux.Handle("GET /api/v1/uploads/batches/{batchId}", requireAuth(http.HandlerFunc(deps.Uploads.GetBatch)))
+	mux.Handle("PUT /api/v1/uploads/batches/{batchId}/items/{uploadId}/content", requireAuth(http.HandlerFunc(deps.Uploads.UploadItemContent)))
 	mux.Handle("POST /api/v1/uploads/batches/{batchId}/complete", requireAuth(http.HandlerFunc(deps.Uploads.CompleteBatch)))
 	mux.Handle("POST /api/v1/uploads/batches/{batchId}/refresh", requireAuth(http.HandlerFunc(deps.Uploads.RefreshBatch)))
 	mux.Handle("DELETE /api/v1/uploads/batches/{batchId}", requireAuth(http.HandlerFunc(deps.Uploads.DeleteBatch)))
@@ -60,6 +61,7 @@ func NewHandler(deps Dependencies) http.Handler {
 
 	// Storage management
 	mux.Handle("GET /api/v1/storage/usage", requireAuth(http.HandlerFunc(deps.Storage.Usage)))
+	mux.Handle("GET /api/v1/storage/staging", requireAuth(http.HandlerFunc(deps.Storage.Staging)))
 
 	// Gallery synchronization
 	mux.Handle("POST /api/v1/gallery/scan", requireAuth(http.HandlerFunc(deps.Gallery.Scan)))
@@ -129,10 +131,28 @@ func NewHandler(deps Dependencies) http.Handler {
 	}
 
 	var h http.Handler = mux
-	h = middleware.MaxBodySize(maxJSONBodyBytes)(h)
+	h = maxJSONBodyExceptStreamingUpload(maxJSONBodyBytes)(h)
 	h = middleware.CORS(deps.CORSAllowedOrigins)(h)
 	h = middleware.SecurityHeaders(h)
 	h = middleware.RequestLogger(deps.Logger)(h)
 	h = middleware.Recoverer(deps.Logger)(h)
 	return h
+}
+
+// maxJSONBodyExceptStreamingUpload applies the strict 1 MiB JSON limit to all routes
+// except the streaming local-first photo upload endpoint, which enforces MAX_UPLOAD_SIZE_MB.
+func maxJSONBodyExceptStreamingUpload(limit int64) func(http.Handler) http.Handler {
+	wrap := middleware.MaxBodySize(limit)
+	return func(next http.Handler) http.Handler {
+		limited := wrap(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut &&
+				strings.HasPrefix(r.URL.Path, "/api/v1/uploads/batches/") &&
+				strings.HasSuffix(r.URL.Path, "/content") {
+				next.ServeHTTP(w, r)
+				return
+			}
+			limited.ServeHTTP(w, r)
+		})
+	}
 }

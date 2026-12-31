@@ -32,6 +32,7 @@ type RcloneClient struct {
 	username       string
 	password       string
 	mountPath      string
+	mergerFSPath   string
 	vfsName        string
 	r2Prefix       string
 	mountInfoPath  string
@@ -49,6 +50,7 @@ type RcloneConfig struct {
 	Username       string
 	Password       string
 	MountPath      string
+	MergerFSPath   string
 	VFSName        string
 	R2Prefix       string
 	MountInfoPath  string
@@ -100,6 +102,7 @@ func NewRcloneClient(cfg RcloneConfig) *RcloneClient {
 		username:       cfg.Username,
 		password:       cfg.Password,
 		mountPath:      strings.TrimSpace(cfg.MountPath),
+		mergerFSPath:   strings.TrimSpace(cfg.MergerFSPath),
 		vfsName:        strings.TrimSpace(cfg.VFSName),
 		r2Prefix:       cfg.R2Prefix,
 		mountInfoPath:  mountInfoPath,
@@ -172,9 +175,123 @@ func (c *RcloneClient) CheckAvailable(ctx context.Context) error {
 		)
 	}
 
+	if c.mergerFSPath != "" {
+		entry, err := c.verifyOSMount(ctx, c.mergerFSPath)
+		if err != nil {
+			return fmt.Errorf("mergerfs mount check failed: %w", err)
+		}
+		if !strings.Contains(strings.ToLower(entry.FSType), "mergerfs") {
+			return fmt.Errorf("mergerfs mount path %q has unexpected fstype %q", entry.MountPoint, entry.FSType)
+		}
+		if err := c.verifyMountAccessible(ctx, c.mergerFSPath); err != nil {
+			return fmt.Errorf("mergerfs mount inaccessible: %w", err)
+		}
+		attrs = append(attrs,
+			slog.String("mergerfs_mount_path", entry.MountPoint),
+			slog.String("mergerfs_fs_type", entry.FSType),
+		)
+	}
+
 	c.logger.Debug("rclone health check passed", attrs...)
 	return nil
 }
+
+// CheckMergerFSHealth validates that the configured mergerfs mount is mounted,
+// has a mergerfs fstype, is readable, and is not unexpectedly empty when the
+// underlying rclone mount contains entries.
+func (c *RcloneClient) CheckMergerFSHealth(ctx context.Context) error {
+	if c.mergerFSPath == "" {
+		return nil
+	}
+	entry, err := c.verifyOSMount(ctx, c.mergerFSPath)
+	if err != nil {
+		return fmt.Errorf("mergerfs mount unhealthy: %w", err)
+	}
+	if !strings.Contains(strings.ToLower(entry.FSType), "mergerfs") {
+		return fmt.Errorf("mergerfs mount path %q has unexpected fstype %q", entry.MountPoint, entry.FSType)
+	}
+	if err := c.verifyMountAccessible(ctx, c.mergerFSPath); err != nil {
+		return fmt.Errorf("mergerfs mount inaccessible: %w", err)
+	}
+	if c.mountPath != "" {
+		rcloneEmpty, rErr := isDirEmptyBounded(ctx, c.mountPath, c.fsCheckTimeout)
+		unionEmpty, uErr := isDirEmptyBounded(ctx, c.mergerFSPath, c.fsCheckTimeout)
+		if rErr == nil && uErr == nil && !rcloneEmpty && unionEmpty {
+			return fmt.Errorf("mergerfs mount %q is unexpectedly empty while rclone mount %q is non-empty", c.mergerFSPath, c.mountPath)
+		}
+	}
+	return nil
+}
+
+// ConfirmObjectReadable opens and reads 1 byte of objectKey under mountRoot (either
+// RCLONE_MOUNT_PATH or MERGERFS_MOUNT_PATH) to prove actual read access—not just
+// directory listing or cached stat metadata—and returns its FileInfo.
+func (c *RcloneClient) ConfirmObjectReadable(ctx context.Context, mountRoot, objectKey string, expectedSize int64) (os.FileInfo, error) {
+	if strings.TrimSpace(mountRoot) == "" {
+		return nil, errors.New("mount root is not configured")
+	}
+	rel := strings.TrimPrefix(objectKey, c.r2Prefix)
+	cleanRoot := filepath.Clean(mountRoot)
+	cleanFull := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(rel)))
+	if !strings.HasPrefix(cleanFull, cleanRoot+string(os.PathSeparator)) {
+		return nil, errors.New("resolved mount path escapes mount root")
+	}
+	var fi os.FileInfo
+	err := runWithTimeout(ctx, c.fsCheckTimeout, func() error {
+		info, statErr := os.Stat(cleanFull)
+		if statErr != nil {
+			return statErr
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("mount path %q is not a regular file", rel)
+		}
+		if expectedSize > 0 && info.Size() != expectedSize {
+			return fmt.Errorf("mount file size %d does not match expected %d", info.Size(), expectedSize)
+		}
+		f, openErr := os.Open(cleanFull)
+		if openErr != nil {
+			return openErr
+		}
+		defer f.Close()
+		var b [1]byte
+		if info.Size() > 0 {
+			n, rErr := f.Read(b[:])
+			if n == 0 && rErr != nil {
+				return fmt.Errorf("read probe failed for %q: %w", rel, rErr)
+			}
+		}
+		fi = info
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return fi, nil
+}
+
+func isDirEmptyBounded(ctx context.Context, dirPath string, timeout time.Duration) (bool, error) {
+	empty := false
+	err := runWithTimeout(ctx, timeout, func() error {
+		d, err := os.Open(dirPath)
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		entries, err := d.ReadDir(1)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		empty = len(entries) == 0
+		return nil
+	})
+	return empty, err
+}
+
+// MountPath returns the configured rclone mount path (may be empty).
+func (c *RcloneClient) MountPath() string { return c.mountPath }
+
+// MergerFSPath returns the configured mergerfs mount path (may be empty).
+func (c *RcloneClient) MergerFSPath() string { return c.mergerFSPath }
 
 // ListVFS returns the active VFS identifiers reported by POST /vfs/list.
 func (c *RcloneClient) ListVFS(ctx context.Context) ([]string, error) {

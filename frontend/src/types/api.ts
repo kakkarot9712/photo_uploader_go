@@ -40,7 +40,9 @@ export interface CreateFileRequest {
 export interface PresignedFile {
   uploadId: string;
   objectKey: string;
+  uploadMode?: 'local' | 'remote';
   uploadUrl: string;
+  localUploadUrl?: string;
   method: string;
   headers: Record<string, string>;
   expiresAt: string;
@@ -48,6 +50,7 @@ export interface PresignedFile {
 
 export interface CreateBatchResponse {
   batchId: string;
+  uploadMode?: 'local' | 'remote';
   files: PresignedFile[];
 }
 
@@ -58,6 +61,21 @@ export interface RefreshBatchResponse {
 
 export type UploadItemStatus = 'pending' | 'completed' | 'failed' | 'expired' | 'deleted';
 
+export type LifecycleState =
+  | 'RECEIVED'
+  | 'STAGING'
+  | 'STAGED_LOCALLY'
+  | 'UPLOADING_TO_R2'
+  | 'UPLOADED_TO_R2'
+  | 'R2_VERIFIED'
+  | 'CACHE_REFRESHED'
+  | 'IMMICH_SCAN_QUEUED'
+  | 'IMMICH_PROCESSING'
+  | 'IMMICH_PROCESSING_COMPLETED'
+  | 'LOCAL_CLEANUP_PENDING'
+  | 'COMPLETED'
+  | 'FAILED';
+
 export interface ItemStatusView {
   uploadId: string;
   objectKey: string;
@@ -67,9 +85,40 @@ export interface ItemStatusView {
   declaredSize: number;
   actualSize?: number;
   status: UploadItemStatus;
+  uploadMode?: 'local' | 'remote';
+  lifecycleState?: LifecycleState;
+  localStagingStatus?: string;
+  r2UploadStatus?: string;
+  immichSyncStatus?: string;
+  thumbnailStatus?: string;
+  localCleanupStatus?: string;
+  immichAssetId?: string;
+  checksumSha256?: string;
+  retryCount?: number;
+  cleanupEligibleAt?: string;
   error?: string;
   expiresAt: string;
   updatedAt: string;
+}
+
+export interface StagingStatsPayload {
+  usedBytes: number;
+  maxBytes: number;
+  freeBytes?: number;
+  minFreeBytes?: number;
+  pendingFiles: number;
+  processingFiles: number;
+  cleanupPendingFiles: number;
+  retainedFiles?: number;
+  failedFiles?: number;
+  tempFiles?: number;
+  healthy: boolean;
+  unhealthyReason?: string;
+}
+
+export interface StagingStatusResponse {
+  enabled: boolean;
+  staging: StagingStatsPayload;
 }
 
 export type BatchStatus = 'pending' | 'partial' | 'completed' | 'failed' | 'deleted';
@@ -160,4 +209,5 @@ export interface AppMetaResponse {
   maxStorageBytes: number;
   allowedMimeTypes: string[];
   presignedUrlTtlSeconds: number;
+  localStagingEnabled?: boolean;
 }

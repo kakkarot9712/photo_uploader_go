@@ -16,6 +16,7 @@ import type {
   PhotoView,
   RefreshBatchResponse,
   SessionResponse,
+  StagingStatusResponse,
   UsageReport,
 } from '../types/api';
 
@@ -46,10 +47,10 @@ export const api = {
   meta: () => apiRequest<AppMetaResponse>('/api/v1/meta'),
 
   // Upload batches
-  createUploadBatch: (files: CreateFileRequest[]) =>
+  createUploadBatch: (files: CreateFileRequest[], uploadMode?: 'local' | 'remote') =>
     apiRequest<CreateBatchResponse>('/api/v1/uploads/batches', {
       method: 'POST',
-      body: { files },
+      body: uploadMode ? { files, uploadMode } : { files },
     }),
   getUploadBatch: (batchId: string) =>
     apiRequest<BatchStatusView>(`/api/v1/uploads/batches/${encodeURIComponent(batchId)}`),
@@ -103,6 +104,8 @@ export const api = {
   // Storage & gallery
   getStorageUsage: (refresh = false) =>
     apiRequest<UsageReport>(`/api/v1/storage/usage${refresh ? '?refresh=true' : ''}`),
+  getStagingStatus: () =>
+    apiRequest<StagingStatusResponse>('/api/v1/storage/staging'),
   getGalleryStatus: () => apiRequest<GalleryStatusSnapshot>('/api/v1/gallery/status'),
   triggerGalleryScan: () =>
     apiRequest<GalleryScanResponse>('/api/v1/gallery/scan', {

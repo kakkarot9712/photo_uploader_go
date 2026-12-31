@@ -22,6 +22,8 @@ import (
 //   - POST /api/albums                      (create album matching R2 folder prefix)
 //   - PUT  /api/albums/{id}/assets          (add indexed external-library asset IDs to album)
 //   - POST /api/search/metadata             (locate indexed assets by originalFileName / originalPath)
+//   - GET  /api/assets/{id}                 (inspect per-asset metadata/offline/thumbhash status)
+//   - HEAD/GET /api/assets/{id}/thumbnail   (verify generated thumbnail & preview media availability)
 type ImmichClient struct {
 	baseURL    string
 	apiKey     string
@@ -288,60 +290,196 @@ func (c *ImmichClient) AddAssetsToAlbum(ctx context.Context, albumID string, ass
 	return nil
 }
 
-// FindAssetIDByObjectKey looks up an already-indexed Immich asset corresponding to an R2 object key
-// via POST /api/search/metadata. Returns ("", nil) if the asset is not yet indexed by Immich.
-func (c *ImmichClient) FindAssetIDByObjectKey(ctx context.Context, objectKey string) (string, error) {
+// AssetDetail captures the subset of Immich's AssetResponseDto used for
+// per-asset discovery and processing completion checks.
+//
+// API Limitation: Immich does not expose a dedicated per-asset job queue completion
+// endpoint. Readiness is inferred conservatively from hasMetadata, thumbhash, !isOffline,
+// !isTrashed, and HTTP 200 responses for both thumbnail and preview media endpoints.
+type AssetDetail struct {
+	ID               string `json:"id"`
+	OriginalFileName string `json:"originalFileName"`
+	OriginalPath     string `json:"originalPath"`
+	Type             string `json:"type"`
+	IsOffline        bool   `json:"isOffline"`
+	IsTrashed        bool   `json:"isTrashed"`
+	HasMetadata      bool   `json:"hasMetadata"`
+	Thumbhash        string `json:"thumbhash"`
+}
+
+// GetAsset fetches detailed metadata for a single Immich asset via GET /api/assets/{id}.
+func (c *ImmichClient) GetAsset(ctx context.Context, assetID string) (*AssetDetail, error) {
+	if strings.TrimSpace(assetID) == "" {
+		return nil, fmt.Errorf("immich asset ID is required")
+	}
+	endpoint := fmt.Sprintf("%s/api/assets/%s", c.baseURL, assetID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	c.setAuthHeaders(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("immich get asset request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("immich get asset returned status %d", resp.StatusCode)
+	}
+	var detail AssetDetail
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&detail); err != nil {
+		return nil, fmt.Errorf("decode immich asset detail: %w", err)
+	}
+	return &detail, nil
+}
+
+// CheckThumbnailAvailable verifies whether Immich has generated media for the given
+// asset and size ("thumbnail" or "preview") via GET/HEAD /api/assets/{id}/thumbnail?size=<size>.
+// Returns (available, supported, err). If the endpoint returns 401/403/501 it reports supported=false
+// so callers can conservatively retain staged files rather than deleting prematurely.
+func (c *ImmichClient) CheckThumbnailAvailable(ctx context.Context, assetID, size string) (available bool, supported bool, err error) {
+	if strings.TrimSpace(assetID) == "" {
+		return false, true, fmt.Errorf("immich asset ID is required")
+	}
+	if size == "" {
+		size = "thumbnail"
+	}
+	endpoint := fmt.Sprintf("%s/api/assets/%s/thumbnail?size=%s", c.baseURL, assetID, size)
+
+	// Try HEAD first to avoid transferring image bytes across loopback.
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
+	if err != nil {
+		return false, false, err
+	}
+	c.setAuthHeaders(req)
+	req.Header.Set("Accept", "*/*")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false, true, fmt.Errorf("immich thumbnail check request: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	resp.Body.Close()
+
+	if resp.StatusCode == http.StatusMethodNotAllowed {
+		// Fall back to a bounded GET that reads at most 1 byte.
+		getReq, gErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if gErr != nil {
+			return false, false, gErr
+		}
+		c.setAuthHeaders(getReq)
+		getReq.Header.Set("Accept", "*/*")
+		getResp, gErr := c.httpClient.Do(getReq)
+		if gErr != nil {
+			return false, true, fmt.Errorf("immich thumbnail GET check: %w", gErr)
+		}
+		defer getResp.Body.Close()
+		var probe [1]byte
+		n, _ := io.ReadFull(getResp.Body, probe[:])
+		switch getResp.StatusCode {
+		case http.StatusOK:
+			return n > 0, true, nil
+		case http.StatusNotFound:
+			return false, true, nil
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotImplemented:
+			return false, false, nil
+		default:
+			if getResp.StatusCode >= 200 && getResp.StatusCode < 300 {
+				return n > 0, true, nil
+			}
+			return false, true, fmt.Errorf("immich thumbnail GET returned status %d", getResp.StatusCode)
+		}
+	}
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return true, true, nil
+	case http.StatusNotFound:
+		return false, true, nil
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotImplemented:
+		return false, false, nil
+	default:
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return true, true, nil
+		}
+		return false, true, fmt.Errorf("immich thumbnail HEAD returned status %d", resp.StatusCode)
+	}
+}
+
+// FindAssetByObjectKey looks up an indexed Immich asset matching objectKey (and optionally
+// verifying it sits under externalLibPath). Returns (nil, nil) if not yet discovered.
+func (c *ImmichClient) FindAssetByObjectKey(ctx context.Context, objectKey, externalLibPath string) (*AssetDetail, error) {
 	baseName := path.Base(objectKey)
 	payload, err := json.Marshal(struct {
 		OriginalFileName string `json:"originalFileName"`
 	}{OriginalFileName: baseName})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/search/metadata", bytes.NewReader(payload))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	c.setAuthHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("immich search metadata request: %w", err)
+		return nil, fmt.Errorf("immich search metadata request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("immich search metadata returned status %d", resp.StatusCode)
+		return nil, fmt.Errorf("immich search metadata returned status %d", resp.StatusCode)
 	}
 	var searchResp struct {
 		Assets struct {
-			Items []struct {
-				ID               string `json:"id"`
-				OriginalFileName string `json:"originalFileName"`
-				OriginalPath     string `json:"originalPath"`
-			} `json:"items"`
+			Items []AssetDetail `json:"items"`
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&searchResp); err != nil {
-		return "", fmt.Errorf("decode immich search metadata: %w", err)
+		return nil, fmt.Errorf("decode immich search metadata: %w", err)
 	}
 
 	items := searchResp.Assets.Items
 	if len(items) == 0 {
-		return "", nil
+		return nil, nil
 	}
 	normalizedKey := strings.TrimLeft(objectKey, "/")
-	for _, it := range items {
-		normPath := strings.ReplaceAll(it.OriginalPath, "\\", "/")
+	expectedFull := ""
+	if lib := strings.TrimRight(strings.ReplaceAll(externalLibPath, "\\", "/"), "/"); lib != "" {
+		expectedFull = lib + "/" + normalizedKey
+	}
+	for i := range items {
+		normPath := strings.ReplaceAll(items[i].OriginalPath, "\\", "/")
+		if expectedFull != "" && normPath == expectedFull {
+			it := items[i]
+			return &it, nil
+		}
 		if normPath == normalizedKey || strings.HasSuffix(normPath, "/"+normalizedKey) {
-			return it.ID, nil
+			it := items[i]
+			return &it, nil
 		}
 	}
-	if len(items) == 1 && items[0].OriginalFileName == baseName {
-		return items[0].ID, nil
+	return nil, nil
+}
+
+// FindAssetIDByObjectKey looks up an already-indexed Immich asset corresponding to an R2 object key
+// via POST /api/search/metadata. Returns ("", nil) if the asset is not yet indexed by Immich.
+func (c *ImmichClient) FindAssetIDByObjectKey(ctx context.Context, objectKey string) (string, error) {
+	detail, err := c.FindAssetByObjectKey(ctx, objectKey, "")
+	if err != nil {
+		return "", err
 	}
-	return "", nil
+	if detail == nil {
+		return "", nil
+	}
+	return detail.ID, nil
 }
 
 func (c *ImmichClient) setAuthHeaders(req *http.Request) {

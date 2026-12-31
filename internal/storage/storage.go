@@ -31,11 +31,25 @@ var ErrInvalidSignature = errors.New("invalid media signature")
 
 // ObjectInfo holds metadata for a stored object.
 type ObjectInfo struct {
-	Key          string
-	Size         int64
-	ETag         string
-	ContentType  string
-	LastModified time.Time
+	Key            string
+	Size           int64
+	ETag           string
+	ContentType    string
+	LastModified   time.Time
+	ChecksumSHA256 string
+	Metadata       map[string]string
+}
+
+// PutFileResult captures metadata returned after uploading a local file to object storage.
+type PutFileResult struct {
+	ETag           string
+	ChecksumSHA256 string
+	Size           int64
+}
+
+// ObjectUploader is optionally implemented by Store backends supporting direct streaming uploads from disk.
+type ObjectUploader interface {
+	PutFile(ctx context.Context, key, filePath, contentType string, size int64, sha256Hex string) (*PutFileResult, error)
 }
 
 // PresignedRequest describes a presigned HTTP request returned to the browser.

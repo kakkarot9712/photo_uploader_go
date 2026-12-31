@@ -43,6 +43,19 @@ export function DashboardPage() {
     staleTime: 10 * 60 * 1000,
   });
 
+  const stagingQuery = useQuery({
+    queryKey: ['staging-status'],
+    queryFn: api.getStagingStatus,
+    enabled: metaQuery.data?.localStagingEnabled === true,
+    refetchInterval: (query) => {
+      const s = query.state.data?.staging;
+      if (s && (s.pendingFiles > 0 || s.processingFiles > 0 || s.cleanupPendingFiles > 0)) {
+        return 5_000;
+      }
+      return 30_000;
+    },
+  });
+
   const refreshUsage = useMutation({
     mutationFn: () => api.getStorageUsage(true),
     onSuccess: (data) => {
@@ -293,6 +306,50 @@ export function DashboardPage() {
           </Button>
         </div>
       </Card>
+
+      {stagingQuery.data?.enabled && (
+        <Card className="p-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Local-First Staging
+                </h2>
+                <StatusBadge tone={stagingQuery.data.staging.healthy ? 'success' : 'warning'}>
+                  {stagingQuery.data.staging.healthy ? 'Healthy' : 'Attention'}
+                </StatusBadge>
+              </div>
+              <div className="mt-2 space-y-1 text-xs text-slate-600 dark:text-slate-300">
+                <p>
+                  Disk used:{' '}
+                  <span className="font-medium text-slate-900 dark:text-slate-100">
+                    {formatBytes(stagingQuery.data.staging.usedBytes)} /{' '}
+                    {formatBytes(stagingQuery.data.staging.maxBytes)}
+                  </span>
+                </p>
+                <p>
+                  Pending: <span className="font-medium">{stagingQuery.data.staging.pendingFiles}</span>
+                  {' • '}Processing in Immich:{' '}
+                  <span className="font-medium">{stagingQuery.data.staging.processingFiles}</span>
+                  {' • '}Cleanup pending:{' '}
+                  <span className="font-medium">{stagingQuery.data.staging.cleanupPendingFiles}</span>
+                  {(stagingQuery.data.staging.retainedFiles ?? 0) > 0 && (
+                    <>
+                      {' • '}Retained:{' '}
+                      <span className="font-medium">{stagingQuery.data.staging.retainedFiles}</span>
+                    </>
+                  )}
+                </p>
+                {stagingQuery.data.staging.unhealthyReason && (
+                  <p className="text-amber-600 dark:text-amber-400">
+                    {stagingQuery.data.staging.unhealthyReason}
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        </Card>
+      )}
     </div>
   );
 }

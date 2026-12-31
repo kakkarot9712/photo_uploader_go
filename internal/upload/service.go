@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"photo-vault/internal/staging"
 	"photo-vault/internal/storage"
 	"photo-vault/internal/store"
 )
@@ -33,12 +35,55 @@ type ValidationError struct {
 
 func (e *ValidationError) Error() string { return e.Message }
 
-// QuotaExceededError indicates the upload batch would exceed MAX_STORAGE_GB (HTTP 403/507/409).
+// QuotaExceededError indicates the upload batch would exceed MAX_STORAGE_GB (HTTP 507).
 type QuotaExceededError struct {
 	Message string
 }
 
 func (e *QuotaExceededError) Error() string { return e.Message }
+
+// CapacityError indicates local staging disk capacity is temporarily exhausted (HTTP 507).
+type CapacityError struct {
+	Message string
+}
+
+func (e *CapacityError) Error() string { return e.Message }
+
+// ConcurrencyError indicates local staging concurrency limit is reached (HTTP 429).
+type ConcurrencyError struct {
+	Message string
+}
+
+func (e *ConcurrencyError) Error() string { return e.Message }
+
+// ConflictError indicates an upload item already exists or cannot be overwritten (HTTP 409).
+type ConflictError struct {
+	Message string
+}
+
+func (e *ConflictError) Error() string { return e.Message }
+
+// StagingStatusResponse wraps local staging metrics for GET /api/v1/storage/staging.
+type StagingStatusResponse struct {
+	Enabled bool                `json:"enabled"`
+	Staging StagingStatsPayload `json:"staging"`
+}
+
+// StagingStatsPayload mirrors the JSON contract for local staging capacity & lifecycle counts.
+type StagingStatsPayload struct {
+	UsedBytes           int64  `json:"usedBytes"`
+	MaxBytes            int64  `json:"maxBytes"`
+	FreeBytes           int64  `json:"freeBytes,omitempty"`
+	MinFreeBytes        int64  `json:"minFreeBytes,omitempty"`
+	PendingFiles        int64  `json:"pendingFiles"`
+	ProcessingFiles     int64  `json:"processingFiles"`
+	CleanupPendingFiles int64  `json:"cleanupPendingFiles"`
+	RetainedFiles       int64  `json:"retainedFiles,omitempty"`
+	FailedFiles         int64  `json:"failedFiles,omitempty"`
+	TempFiles           int64  `json:"tempFiles,omitempty"`
+	Healthy             bool   `json:"healthy"`
+	UnhealthyReason     string `json:"unhealthyReason,omitempty"`
+}
 
 // GalleryScheduler is implemented by gallery.Worker.
 type GalleryScheduler interface {
@@ -63,35 +108,49 @@ type CreateFileRequest struct {
 	Folder      string `json:"folder,omitempty"`
 }
 
-// PresignedFile describes the presigned upload details returned to the client.
+// PresignedFile describes the upload target details returned to the client.
 type PresignedFile struct {
-	UploadID  string            `json:"uploadId"`
-	ObjectKey string            `json:"objectKey"`
-	UploadURL string            `json:"uploadUrl"`
-	Method    string            `json:"method"`
-	Headers   map[string]string `json:"headers"`
-	ExpiresAt time.Time         `json:"expiresAt"`
+	UploadID       string            `json:"uploadId"`
+	ObjectKey      string            `json:"objectKey"`
+	UploadMode     string            `json:"uploadMode,omitempty"`
+	UploadURL      string            `json:"uploadUrl"`
+	LocalUploadURL string            `json:"localUploadUrl,omitempty"`
+	Method         string            `json:"method"`
+	Headers        map[string]string `json:"headers"`
+	ExpiresAt      time.Time         `json:"expiresAt"`
 }
 
 // CreateBatchResponse is returned by POST /api/v1/uploads/batches.
 type CreateBatchResponse struct {
-	BatchID string          `json:"batchId"`
-	Files   []PresignedFile `json:"files"`
+	BatchID    string          `json:"batchId"`
+	UploadMode string          `json:"uploadMode,omitempty"`
+	Files      []PresignedFile `json:"files"`
 }
 
 // ItemStatusView represents a single upload item's persisted state.
 type ItemStatusView struct {
-	UploadID         string    `json:"uploadId"`
-	ObjectKey        string    `json:"objectKey"`
-	PhotoID          string    `json:"photoId,omitempty"`
-	OriginalFilename string    `json:"originalFilename"`
-	ContentType      string    `json:"contentType"`
-	DeclaredSize     int64     `json:"declaredSize"`
-	ActualSize       *int64    `json:"actualSize,omitempty"`
-	Status           string    `json:"status"`
-	Error            string    `json:"error,omitempty"`
-	ExpiresAt        time.Time `json:"expiresAt"`
-	UpdatedAt        time.Time `json:"updatedAt"`
+	UploadID           string     `json:"uploadId"`
+	ObjectKey          string     `json:"objectKey"`
+	PhotoID            string     `json:"photoId,omitempty"`
+	OriginalFilename   string     `json:"originalFilename"`
+	ContentType        string     `json:"contentType"`
+	DeclaredSize       int64      `json:"declaredSize"`
+	ActualSize         *int64     `json:"actualSize,omitempty"`
+	Status             string     `json:"status"`
+	UploadMode         string     `json:"uploadMode,omitempty"`
+	LifecycleState     string     `json:"lifecycleState,omitempty"`
+	LocalStagingStatus string     `json:"localStagingStatus,omitempty"`
+	R2UploadStatus     string     `json:"r2UploadStatus,omitempty"`
+	ImmichSyncStatus   string     `json:"immichSyncStatus,omitempty"`
+	ThumbnailStatus    string     `json:"thumbnailStatus,omitempty"`
+	LocalCleanupStatus string     `json:"localCleanupStatus,omitempty"`
+	ImmichAssetID      string     `json:"immichAssetId,omitempty"`
+	ChecksumSHA256     string     `json:"checksumSha256,omitempty"`
+	RetryCount         int        `json:"retryCount,omitempty"`
+	CleanupEligibleAt  *time.Time `json:"cleanupEligibleAt,omitempty"`
+	Error              string     `json:"error,omitempty"`
+	ExpiresAt          time.Time  `json:"expiresAt"`
+	UpdatedAt          time.Time  `json:"updatedAt"`
 }
 
 // BatchStatusView is returned by GET /api/v1/uploads/batches/{batchId}.
@@ -138,6 +197,8 @@ type Service struct {
 	store       *store.Store
 	objectStore storage.Store
 	gallery     GalleryScheduler
+	stagingMgr  *staging.Manager
+	pipeline    *LocalPipeline
 	logger      *slog.Logger
 	cfg         Config
 	allowedMIME map[string]struct{}
@@ -181,6 +242,17 @@ func (s *Service) SetClock(fn func() time.Time) {
 	s.now = fn
 }
 
+// SetLocalStaging attaches the local-first staging manager and background pipeline worker.
+func (s *Service) SetLocalStaging(mgr *staging.Manager, pipeline *LocalPipeline) {
+	s.stagingMgr = mgr
+	s.pipeline = pipeline
+}
+
+// LocalStagingEnabled reports whether backend local-first staging is configured and active.
+func (s *Service) LocalStagingEnabled() bool {
+	return s.stagingMgr != nil
+}
+
 // Policy returns a copy of the upload policy configuration.
 func (s *Service) Policy() Config {
 	mimes := make([]string, len(s.cfg.AllowedMIMETypes))
@@ -191,8 +263,27 @@ func (s *Service) Policy() Config {
 }
 
 // CreateBatch validates upload requests, reserves storage quota, generates unique keys
-// and presigned PUT URLs, and persists the batch atomically.
+// and presigned PUT URLs (plus local upload URLs when staging is enabled), and persists
+// the batch atomically.
 func (s *Service) CreateBatch(ctx context.Context, files []CreateFileRequest) (*CreateBatchResponse, error) {
+	return s.CreateBatchWithMode(ctx, files, "")
+}
+
+// CreateBatchWithMode creates a batch for either direct-to-R2 presigned uploads ("remote")
+// or backend local-first staged uploads ("local"). Empty mode preserves backwards compatibility
+// while advertising localUploadUrl when local staging is enabled.
+func (s *Service) CreateBatchWithMode(ctx context.Context, files []CreateFileRequest, requestedMode string) (*CreateBatchResponse, error) {
+	mode := strings.ToLower(strings.TrimSpace(requestedMode))
+	switch mode {
+	case "", store.UploadModeRemote:
+		mode = store.UploadModeRemote
+	case store.UploadModeLocal:
+		if s.stagingMgr == nil {
+			return nil, &ValidationError{Message: "local staging upload mode is not enabled on this server"}
+		}
+	default:
+		return nil, &ValidationError{Message: fmt.Sprintf("unsupported uploadMode %q (expected \"local\" or \"remote\")", requestedMode)}
+	}
 	if len(files) == 0 {
 		return nil, &ValidationError{Message: "at least one file is required"}
 	}
@@ -265,30 +356,56 @@ func (s *Service) CreateBatch(ctx context.Context, files []CreateFileRequest) (*
 		if err != nil {
 			return nil, fmt.Errorf("generate object key: %w", err)
 		}
-		signed, err := s.objectStore.PresignPut(ctx, objectKey, f.ContentType, s.cfg.PresignedURLTTL)
-		if err != nil {
-			return nil, fmt.Errorf("presign upload: %w", err)
+
+		var (
+			uploadURL      string
+			localUploadURL string
+			method         = "PUT"
+			headers        = map[string]string{"Content-Type": f.ContentType}
+			expiresAt      = now.Add(s.cfg.PresignedURLTTL)
+			lifecycle      string
+		)
+		if s.stagingMgr != nil {
+			localUploadURL = fmt.Sprintf("/api/v1/uploads/batches/%s/items/%s/content", batchID, uploadID)
 		}
-		expiresAt := signed.ExpiresAt
+		if mode == store.UploadModeLocal {
+			lifecycle = store.LifecycleReceived
+		} else {
+			signed, err := s.objectStore.PresignPut(ctx, objectKey, f.ContentType, s.cfg.PresignedURLTTL)
+			if err != nil {
+				return nil, fmt.Errorf("presign upload: %w", err)
+			}
+			uploadURL = signed.URL
+			method = signed.Method
+			headers = signed.Headers
+			expiresAt = signed.ExpiresAt
+		}
+
 		items = append(items, store.UploadItem{
-			ID:               uploadID,
-			BatchID:          batchID,
-			ObjectKey:        objectKey,
-			OriginalFilename: f.Filename,
-			ContentType:      f.ContentType,
-			DeclaredSize:     f.Size,
-			Status:           store.ItemStatusPending,
-			ExpiresAt:        expiresAt,
-			CreatedAt:        now,
-			UpdatedAt:        now,
+			ID:                 uploadID,
+			BatchID:            batchID,
+			ObjectKey:          objectKey,
+			OriginalFilename:   f.Filename,
+			ContentType:        f.ContentType,
+			DeclaredSize:       f.Size,
+			Status:             store.ItemStatusPending,
+			UploadMode:         mode,
+			LifecycleState:     lifecycle,
+			ThumbnailStatus:    store.ThumbnailStatusUnknown,
+			LocalCleanupStatus: store.CleanupStatusNone,
+			ExpiresAt:          expiresAt,
+			CreatedAt:          now,
+			UpdatedAt:          now,
 		})
 		presignedFiles = append(presignedFiles, PresignedFile{
-			UploadID:  uploadID,
-			ObjectKey: objectKey,
-			UploadURL: signed.URL,
-			Method:    signed.Method,
-			Headers:   signed.Headers,
-			ExpiresAt: expiresAt,
+			UploadID:       uploadID,
+			ObjectKey:      objectKey,
+			UploadMode:     mode,
+			UploadURL:      uploadURL,
+			LocalUploadURL: localUploadURL,
+			Method:         method,
+			Headers:        headers,
+			ExpiresAt:      expiresAt,
 		})
 	}
 
@@ -305,13 +422,171 @@ func (s *Service) CreateBatch(ctx context.Context, files []CreateFileRequest) (*
 
 	s.logger.Info("created upload batch",
 		slog.String("batch_id", batchID),
+		slog.String("upload_mode", mode),
 		slog.Int("file_count", len(items)),
 		slog.Int64("total_bytes", batchTotal),
 	)
 
 	return &CreateBatchResponse{
-		BatchID: batchID,
-		Files:   presignedFiles,
+		BatchID:    batchID,
+		UploadMode: mode,
+		Files:      presignedFiles,
+	}, nil
+}
+
+// StageItemContent streams a raw uploaded photo body into local staging, validates
+// exact size and media magic bytes, publishes it atomically for mergerfs/Immich,
+// persists STAGED_LOCALLY in SQLite, and wakes the background recovery/upload worker.
+func (s *Service) StageItemContent(
+	ctx context.Context,
+	batchID, uploadID string,
+	r io.Reader,
+	contentType string,
+	contentLength int64,
+) (*ItemStatusView, error) {
+	if s.stagingMgr == nil {
+		return nil, &ValidationError{Message: "local staging is not enabled"}
+	}
+	item, err := s.store.GetUploadItemByBatchAndID(ctx, batchID, uploadID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Idempotent: if already staged locally or further along, return current status without overwriting.
+	if item.UploadMode == store.UploadModeLocal && item.LifecycleState != "" &&
+		item.LifecycleState != store.LifecycleReceived && item.LifecycleState != store.LifecycleStaging &&
+		item.LifecycleState != store.LifecycleFailed {
+		views := s.toItemViews([]store.UploadItem{*item})
+		return &views[0], nil
+	}
+	if item.Status == store.ItemStatusCompleted {
+		views := s.toItemViews([]store.UploadItem{*item})
+		return &views[0], nil
+	}
+	if item.Status == store.ItemStatusDeleted || item.Status == store.ItemStatusExpired {
+		return nil, &ValidationError{Message: fmt.Sprintf("upload item cannot be staged in status %q", item.Status)}
+	}
+	if contentLength > 0 && contentLength != item.DeclaredSize {
+		return nil, &ValidationError{Message: fmt.Sprintf("content length %d does not match declared size %d", contentLength, item.DeclaredSize)}
+	}
+	if contentType != "" && normalizeMIME(contentType) != normalizeMIME(item.ContentType) && normalizeMIME(contentType) != "application/octet-stream" {
+		return nil, &ValidationError{Message: fmt.Sprintf("content type %q does not match declared %q", contentType, item.ContentType)}
+	}
+
+	now := s.now()
+	item.UploadMode = store.UploadModeLocal
+	item.LifecycleState = store.LifecycleStaging
+	item.UpdatedAt = now
+	if err := s.store.UpdateUploadItemLifecycle(ctx, *item); err != nil {
+		return nil, fmt.Errorf("mark item staging: %w", err)
+	}
+
+	staged, err := s.stagingMgr.StageStream(
+		ctx,
+		s.objectStore.Prefix(),
+		item.ObjectKey,
+		r,
+		item.DeclaredSize,
+		item.ContentType,
+		s.allowedMIME,
+	)
+	if err != nil {
+		now = s.now()
+		item.LastErrorDetail = err.Error()
+		item.UpdatedAt = now
+		switch {
+		case errors.Is(err, staging.ErrCapacityExceeded):
+			item.LifecycleState = store.LifecycleReceived
+			_ = s.store.UpdateUploadItemLifecycle(ctx, *item)
+			return nil, &CapacityError{Message: "local staging storage capacity exhausted; retry later"}
+		case errors.Is(err, staging.ErrConcurrencyLimit):
+			item.LifecycleState = store.LifecycleReceived
+			_ = s.store.UpdateUploadItemLifecycle(ctx, *item)
+			return nil, &ConcurrencyError{Message: "too many concurrent staged uploads; retry shortly"}
+		case errors.Is(err, staging.ErrAlreadyExists):
+			item.LifecycleState = store.LifecycleReceived
+			_ = s.store.UpdateUploadItemLifecycle(ctx, *item)
+			return nil, &ConflictError{Message: "staged file already exists for this object key"}
+		case errors.Is(err, staging.ErrSizeMismatch), errors.Is(err, staging.ErrInvalidMedia), errors.Is(err, storage.ErrInvalidKey):
+			item.LifecycleState = store.LifecycleFailed
+			item.Status = store.ItemStatusFailed
+			item.ErrorMsg = err.Error()
+			_ = s.store.UpdateUploadItemLifecycle(ctx, *item)
+			return nil, &ValidationError{Message: err.Error()}
+		default:
+			item.LifecycleState = store.LifecycleReceived
+			_ = s.store.UpdateUploadItemLifecycle(ctx, *item)
+			return nil, fmt.Errorf("stage upload content: %w", err)
+		}
+	}
+
+	now = s.now()
+	actual := staged.Size
+	modUnix := staged.ModTime.UTC().Unix()
+	item.UploadMode = store.UploadModeLocal
+	item.LifecycleState = store.LifecycleStagedLocally
+	item.LocalStagingPath = staged.StagingPath
+	item.ChecksumSHA256 = staged.SHA256Hex
+	item.ChecksumMD5 = staged.MD5Hex
+	item.ActualSize = &actual
+	item.ModTimeUnix = &modUnix
+	item.StagedAt = &now
+	item.LocalCleanupStatus = store.CleanupStatusStaged
+	item.ThumbnailStatus = store.ThumbnailStatusPending
+	item.LastErrorDetail = ""
+	item.ErrorMsg = ""
+	item.NextAttemptAt = &now
+	item.UpdatedAt = now
+	if err := s.store.UpdateUploadItemLifecycle(ctx, *item); err != nil {
+		// Preserve staged file so recovery can reconcile; do not delete blindly.
+		return nil, fmt.Errorf("persist STAGED_LOCALLY state: %w", err)
+	}
+
+	s.logger.Info("upload staged locally",
+		slog.String("batch_id", batchID),
+		slog.String("upload_id", uploadID),
+		slog.Int64("size_bytes", staged.Size),
+		slog.Duration("staging_duration", staged.Duration),
+	)
+
+	if s.pipeline != nil {
+		s.pipeline.Wake()
+	}
+
+	views := s.toItemViews([]store.UploadItem{*item})
+	return &views[0], nil
+}
+
+// GetStagingStats returns combined filesystem usage and SQLite lifecycle counts
+// for GET /api/v1/storage/staging.
+func (s *Service) GetStagingStats(ctx context.Context) (*StagingStatusResponse, error) {
+	if s.stagingMgr == nil {
+		return &StagingStatusResponse{
+			Enabled: false,
+			Staging: StagingStatsPayload{Healthy: false, UnhealthyReason: "local staging disabled"},
+		}, nil
+	}
+	disk := s.stagingMgr.Stats(ctx)
+	summary, err := s.store.CountLifecycleSummary(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &StagingStatusResponse{
+		Enabled: true,
+		Staging: StagingStatsPayload{
+			UsedBytes:           disk.UsedBytes,
+			MaxBytes:            disk.MaxBytes,
+			FreeBytes:           disk.FreeBytes,
+			MinFreeBytes:        disk.MinFreeBytes,
+			PendingFiles:        summary.PendingFiles,
+			ProcessingFiles:     summary.ProcessingFiles,
+			CleanupPendingFiles: summary.CleanupPendingFiles,
+			RetainedFiles:       summary.RetainedFiles,
+			FailedFiles:         summary.FailedFiles,
+			TempFiles:           disk.TempFileCount,
+			Healthy:             disk.Healthy,
+			UnhealthyReason:     disk.UnhealthyReason,
+		},
 	}, nil
 }
 
@@ -356,6 +631,11 @@ func (s *Service) CompleteBatch(ctx context.Context, batchID string, uploadIDs [
 			}
 		}
 		if item.Status == store.ItemStatusPending || item.Status == store.ItemStatusExpired {
+			// Skip local-mode items that are actively staged or managed by the local pipeline.
+			if item.UploadMode == store.UploadModeLocal && item.LifecycleState != "" &&
+				item.LifecycleState != store.LifecycleReceived {
+				continue
+			}
 			toVerify = append(toVerify, i)
 		}
 	}
@@ -819,17 +1099,32 @@ func (s *Service) toBatchStatusView(batch *store.UploadBatch) *BatchStatusView {
 func (s *Service) toItemViews(items []store.UploadItem) []ItemStatusView {
 	views := make([]ItemStatusView, 0, len(items))
 	for _, item := range items {
+		errMsg := item.ErrorMsg
+		if errMsg == "" && item.LastErrorDetail != "" {
+			errMsg = item.LastErrorDetail
+		}
 		v := ItemStatusView{
-			UploadID:         item.ID,
-			ObjectKey:        item.ObjectKey,
-			OriginalFilename: item.OriginalFilename,
-			ContentType:      item.ContentType,
-			DeclaredSize:     item.DeclaredSize,
-			ActualSize:       item.ActualSize,
-			Status:           item.Status,
-			Error:            item.ErrorMsg,
-			ExpiresAt:        item.ExpiresAt,
-			UpdatedAt:        item.UpdatedAt,
+			UploadID:           item.ID,
+			ObjectKey:          item.ObjectKey,
+			OriginalFilename:   item.OriginalFilename,
+			ContentType:        item.ContentType,
+			DeclaredSize:       item.DeclaredSize,
+			ActualSize:         item.ActualSize,
+			Status:             item.Status,
+			UploadMode:         item.UploadMode,
+			LifecycleState:     item.LifecycleState,
+			LocalStagingStatus: deriveLocalStagingStatus(item),
+			R2UploadStatus:     deriveR2UploadStatus(item),
+			ImmichSyncStatus:   deriveImmichSyncStatus(item),
+			ThumbnailStatus:    item.ThumbnailStatus,
+			LocalCleanupStatus: item.LocalCleanupStatus,
+			ImmichAssetID:      item.ImmichAssetID,
+			ChecksumSHA256:     item.ChecksumSHA256,
+			RetryCount:         item.RetryCount,
+			CleanupEligibleAt:  item.CleanupEligibleAt,
+			Error:              errMsg,
+			ExpiresAt:          item.ExpiresAt,
+			UpdatedAt:          item.UpdatedAt,
 		}
 		if item.Status == store.ItemStatusCompleted {
 			if photoID, err := storage.EncodePhotoID(s.objectStore.Prefix(), item.ObjectKey); err == nil {
@@ -839,6 +1134,86 @@ func (s *Service) toItemViews(items []store.UploadItem) []ItemStatusView {
 		views = append(views, v)
 	}
 	return views
+}
+
+func deriveLocalStagingStatus(item store.UploadItem) string {
+	if item.UploadMode != store.UploadModeLocal {
+		return "skipped"
+	}
+	switch item.LifecycleState {
+	case store.LifecycleReceived:
+		return "pending"
+	case store.LifecycleStaging:
+		return "staging"
+	case store.LifecycleFailed:
+		if item.StagedAt != nil {
+			return "staged"
+		}
+		return "failed"
+	case store.LifecycleCompleted:
+		return "cleaned"
+	default:
+		if item.CleanedUpAt != nil {
+			return "cleaned"
+		}
+		if item.StagedAt != nil {
+			return "staged"
+		}
+		return "pending"
+	}
+}
+
+func deriveR2UploadStatus(item store.UploadItem) string {
+	if item.UploadMode != store.UploadModeLocal {
+		switch item.Status {
+		case store.ItemStatusCompleted:
+			return "verified"
+		case store.ItemStatusFailed:
+			return "failed"
+		case store.ItemStatusExpired:
+			return "expired"
+		default:
+			return "pending"
+		}
+	}
+	switch item.LifecycleState {
+	case store.LifecycleReceived, store.LifecycleStaging, store.LifecycleStagedLocally:
+		return "pending"
+	case store.LifecycleUploadingToR2:
+		return "uploading"
+	case store.LifecycleUploadedToR2:
+		return "uploaded"
+	case store.LifecycleFailed:
+		if item.R2VerifiedAt != nil {
+			return "verified"
+		}
+		return "failed"
+	default:
+		return "verified"
+	}
+}
+
+func deriveImmichSyncStatus(item store.UploadItem) string {
+	if item.UploadMode != store.UploadModeLocal {
+		if item.Status == store.ItemStatusCompleted {
+			return "scan_requested"
+		}
+		return "pending"
+	}
+	switch item.LifecycleState {
+	case store.LifecycleCacheRefreshed:
+		return "cache_refreshed"
+	case store.LifecycleImmichScanQueued:
+		return "scan_queued"
+	case store.LifecycleImmichProcessing:
+		return "processing"
+	case store.LifecycleImmichProcessingCompleted, store.LifecycleLocalCleanupPending, store.LifecycleCompleted:
+		return "completed"
+	case store.LifecycleFailed:
+		return "failed"
+	default:
+		return "pending"
+	}
 }
 
 func normalizeMIME(raw string) string {

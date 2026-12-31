@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -74,7 +75,30 @@ type Config struct {
 	HTTPRequestTimeout   time.Duration
 	TrustProxyHeaders    bool
 
+	LocalStagingEnabled          bool
+	LocalStagingPath             string
+	LocalStagingTempPath         string
+	LocalStagingMaxSizeMB        int64
+	LocalStagingMinFreeMB        int64
+	MergerFSMountPath            string
+	ImmichExternalLibraryPath    string
+	ImmichProcessingPollInterval time.Duration
+	ImmichProcessingTimeout      time.Duration
+	StagingCleanupInterval       time.Duration
+	StagingCleanupGracePeriod    time.Duration
+	UploadWorkerConcurrency      int
+
 	DataDir string
+}
+
+// LocalStagingMaxSizeBytes returns the maximum allowed local staging cache size in bytes.
+func (c *Config) LocalStagingMaxSizeBytes() int64 {
+	return c.LocalStagingMaxSizeMB * 1024 * 1024
+}
+
+// LocalStagingMinFreeBytes returns the minimum required free disk space in bytes.
+func (c *Config) LocalStagingMinFreeBytes() int64 {
+	return c.LocalStagingMinFreeMB * 1024 * 1024
 }
 
 // MaxUploadSizeBytes returns the maximum allowed single upload size in bytes.
@@ -123,6 +147,18 @@ func (c *Config) LogValue() slog.Value {
 		slog.Duration("storage_usage_cache_ttl", c.StorageUsageCacheTTL),
 		slog.Duration("gallery_scan_debounce", c.GalleryScanDebounce),
 		slog.Duration("http_request_timeout", c.HTTPRequestTimeout),
+		slog.Bool("local_staging_enabled", c.LocalStagingEnabled),
+		slog.String("local_staging_path", c.LocalStagingPath),
+		slog.String("local_staging_temp_path", c.LocalStagingTempPath),
+		slog.Int64("local_staging_max_size_mb", c.LocalStagingMaxSizeMB),
+		slog.Int64("local_staging_min_free_mb", c.LocalStagingMinFreeMB),
+		slog.String("mergerfs_mount_path", c.MergerFSMountPath),
+		slog.String("immich_external_library_path", c.ImmichExternalLibraryPath),
+		slog.Duration("immich_processing_poll_interval", c.ImmichProcessingPollInterval),
+		slog.Duration("immich_processing_timeout", c.ImmichProcessingTimeout),
+		slog.Duration("staging_cleanup_interval", c.StagingCleanupInterval),
+		slog.Duration("staging_cleanup_grace_period", c.StagingCleanupGracePeriod),
+		slog.Int("upload_worker_concurrency", c.UploadWorkerConcurrency),
 		slog.String("data_dir", c.DataDir),
 	)
 }
@@ -289,6 +325,19 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 		HTTPRequestTimeout:   parseDuration("HTTP_REQUEST_TIMEOUT", 30*time.Second),
 		TrustProxyHeaders:    parseBool("TRUST_PROXY_HEADERS", false),
 
+		LocalStagingEnabled:          parseBool("LOCAL_STAGING_ENABLED", false),
+		LocalStagingPath:             get("LOCAL_STAGING_PATH", "/mnt/photo-staging"),
+		LocalStagingTempPath:         get("LOCAL_STAGING_TEMP_PATH", "/mnt/photo-staging-tmp"),
+		LocalStagingMaxSizeMB:        parseInt64("LOCAL_STAGING_MAX_SIZE_MB", 2048),
+		LocalStagingMinFreeMB:        parseInt64("LOCAL_STAGING_MIN_FREE_MB", 1024),
+		MergerFSMountPath:            get("MERGERFS_MOUNT_PATH", ""),
+		ImmichExternalLibraryPath:    strings.TrimRight(get("IMMICH_EXTERNAL_LIBRARY_PATH", "/external/photos"), "/"),
+		ImmichProcessingPollInterval: parseDuration("IMMICH_PROCESSING_POLL_INTERVAL", 10*time.Second),
+		ImmichProcessingTimeout:      parseDuration("IMMICH_PROCESSING_TIMEOUT", 30*time.Minute),
+		StagingCleanupInterval:       parseDuration("STAGING_CLEANUP_INTERVAL", 1*time.Minute),
+		StagingCleanupGracePeriod:    parseDuration("STAGING_CLEANUP_GRACE_PERIOD", 2*time.Minute),
+		UploadWorkerConcurrency:      parseInt("UPLOAD_WORKER_CONCURRENCY", 2),
+
 		DataDir: get("DATA_DIR", "./data"),
 	}
 
@@ -385,6 +434,57 @@ func LoadFromLookup(lookup func(string) (string, bool)) (*Config, error) {
 	}
 	if cfg.HTTPRequestTimeout <= 0 {
 		errs = append(errs, "HTTP_REQUEST_TIMEOUT must be positive")
+	}
+
+	if cfg.LocalStagingMaxSizeMB <= 0 {
+		errs = append(errs, "LOCAL_STAGING_MAX_SIZE_MB must be positive")
+	}
+	if cfg.LocalStagingMinFreeMB < 0 {
+		errs = append(errs, "LOCAL_STAGING_MIN_FREE_MB must not be negative")
+	}
+	if cfg.ImmichProcessingPollInterval <= 0 {
+		errs = append(errs, "IMMICH_PROCESSING_POLL_INTERVAL must be positive")
+	}
+	if cfg.ImmichProcessingTimeout <= 0 {
+		errs = append(errs, "IMMICH_PROCESSING_TIMEOUT must be positive")
+	}
+	if cfg.StagingCleanupInterval <= 0 {
+		errs = append(errs, "STAGING_CLEANUP_INTERVAL must be positive")
+	}
+	if cfg.StagingCleanupGracePeriod < 0 {
+		errs = append(errs, "STAGING_CLEANUP_GRACE_PERIOD must not be negative")
+	}
+	if cfg.UploadWorkerConcurrency < 1 || cfg.UploadWorkerConcurrency > 16 {
+		errs = append(errs, "UPLOAD_WORKER_CONCURRENCY must be between 1 and 16")
+	}
+	if cfg.LocalStagingEnabled {
+		if err := validateAbsDir("LOCAL_STAGING_PATH", cfg.LocalStagingPath); err != nil {
+			errs = append(errs, err.Error())
+		}
+		if err := validateAbsDir("LOCAL_STAGING_TEMP_PATH", cfg.LocalStagingTempPath); err != nil {
+			errs = append(errs, err.Error())
+		}
+		if cfg.LocalStagingPath != "" && cfg.LocalStagingTempPath != "" {
+			cleanStage := filepath.Clean(cfg.LocalStagingPath)
+			cleanTemp := filepath.Clean(cfg.LocalStagingTempPath)
+			cfg.LocalStagingPath = cleanStage
+			cfg.LocalStagingTempPath = cleanTemp
+			if cleanStage == cleanTemp ||
+				strings.HasPrefix(cleanTemp, cleanStage+string(os.PathSeparator)) ||
+				strings.HasPrefix(cleanStage, cleanTemp+string(os.PathSeparator)) {
+				errs = append(errs, "LOCAL_STAGING_TEMP_PATH must be separate from and not nested inside LOCAL_STAGING_PATH")
+			}
+		}
+	}
+	if cfg.MergerFSMountPath != "" {
+		if err := validateAbsDir("MERGERFS_MOUNT_PATH", cfg.MergerFSMountPath); err != nil {
+			errs = append(errs, err.Error())
+		} else {
+			cfg.MergerFSMountPath = filepath.Clean(cfg.MergerFSMountPath)
+		}
+	}
+	if cfg.ImmichExternalLibraryPath == "" {
+		cfg.ImmichExternalLibraryPath = "/external/photos"
 	}
 
 	rawMIMEs := get("ALLOWED_MIME_TYPES", "")
@@ -503,4 +603,22 @@ func isSupportedPasswordHash(h string) bool {
 		strings.HasPrefix(h, "$2a$") ||
 		strings.HasPrefix(h, "$2b$") ||
 		strings.HasPrefix(h, "$2y$")
+}
+
+func validateAbsDir(name, raw string) error {
+	if raw == "" {
+		return fmt.Errorf("%s is required when LOCAL_STAGING_ENABLED=true", name)
+	}
+	if strings.ContainsRune(raw, 0) {
+		return fmt.Errorf("%s contains invalid null byte", name)
+	}
+	if !filepath.IsAbs(raw) {
+		return fmt.Errorf("%s must be an absolute path", name)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%s must not contain '..' traversal segments", name)
+		}
+	}
+	return nil
 }

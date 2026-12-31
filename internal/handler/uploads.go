@@ -4,10 +4,13 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"photo-vault/internal/store"
 	"photo-vault/internal/upload"
 )
+
+const streamingUploadReadDeadline = 15 * time.Minute
 
 // UploadHandler serves upload batch endpoints.
 type UploadHandler struct {
@@ -21,7 +24,8 @@ func NewUploadHandler(svc *upload.Service, logger *slog.Logger) *UploadHandler {
 }
 
 type createBatchRequest struct {
-	Files []upload.CreateFileRequest `json:"files"`
+	Files      []upload.CreateFileRequest `json:"files"`
+	UploadMode string                     `json:"uploadMode,omitempty"`
 }
 
 type completeBatchRequest struct {
@@ -36,7 +40,7 @@ func (h *UploadHandler) CreateBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.service.CreateBatch(r.Context(), req.Files)
+	resp, err := h.service.CreateBatchWithMode(r.Context(), req.Files, req.UploadMode)
 	if err != nil {
 		var valErr *upload.ValidationError
 		var quotaErr *upload.QuotaExceededError
@@ -53,6 +57,69 @@ func (h *UploadHandler) CreateBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, resp)
+}
+
+// UploadItemContent handles PUT /api/v1/uploads/batches/{batchId}/items/{uploadId}/content.
+// It streams raw original bytes straight to local staging without buffering the whole file in memory.
+func (h *UploadHandler) UploadItemContent(w http.ResponseWriter, r *http.Request) {
+	batchID := r.PathValue("batchId")
+	uploadID := r.PathValue("uploadId")
+	if batchID == "" || uploadID == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "batchId and uploadId are required")
+		return
+	}
+	if !h.service.LocalStagingEnabled() {
+		writeError(w, http.StatusNotFound, "staging_disabled", "local staging upload mode is not enabled")
+		return
+	}
+
+	// Extend per-request read deadline for large photo uploads over slow Wi-Fi.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(streamingUploadReadDeadline))
+
+	maxBytes := h.service.Policy().MaxUploadSizeBytes
+	if maxBytes > 0 && r.Body != nil {
+		// Allow declared size + 1 byte so exact overflow is detected cleanly.
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes+1)
+	}
+
+	itemView, err := h.service.StageItemContent(
+		r.Context(),
+		batchID,
+		uploadID,
+		r.Body,
+		r.Header.Get("Content-Type"),
+		r.ContentLength,
+	)
+	if err != nil {
+		var valErr *upload.ValidationError
+		var capErr *upload.CapacityError
+		var concErr *upload.ConcurrencyError
+		var confErr *upload.ConflictError
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeError(w, http.StatusNotFound, "not_found", "upload item not found")
+		case errors.As(err, &valErr):
+			writeError(w, http.StatusBadRequest, "validation_error", valErr.Message)
+		case errors.As(err, &capErr):
+			writeError(w, http.StatusInsufficientStorage, "staging_capacity_exceeded", capErr.Message)
+		case errors.As(err, &concErr):
+			w.Header().Set("Retry-After", "2")
+			writeError(w, http.StatusTooManyRequests, "concurrency_limit", concErr.Message)
+		case errors.As(err, &confErr):
+			writeError(w, http.StatusConflict, "conflict", confErr.Message)
+		default:
+			h.logger.Error("stage upload content failed",
+				slog.String("batch_id", batchID),
+				slog.String("upload_id", uploadID),
+				slog.String("error", err.Error()),
+			)
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to stage uploaded file")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, itemView)
 }
 
 // GetBatch handles GET /api/v1/uploads/batches/{batchId}.

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // Register pure-Go SQLite driver.
@@ -27,13 +28,54 @@ const (
 	BatchStatusDeleted   = "deleted"
 )
 
-// Upload item status values.
+// Upload item status values (legacy/API-compatible summary status).
 const (
 	ItemStatusPending   = "pending"
 	ItemStatusCompleted = "completed"
 	ItemStatusFailed    = "failed"
 	ItemStatusExpired   = "expired"
 	ItemStatusDeleted   = "deleted"
+)
+
+// Upload mode values distinguish backend local-first uploads from direct-to-R2 presigned uploads.
+const (
+	UploadModeRemote = "remote"
+	UploadModeLocal  = "local"
+)
+
+// Persistent local-first upload lifecycle states.
+const (
+	LifecycleReceived                  = "RECEIVED"
+	LifecycleStaging                   = "STAGING"
+	LifecycleStagedLocally             = "STAGED_LOCALLY"
+	LifecycleUploadingToR2             = "UPLOADING_TO_R2"
+	LifecycleUploadedToR2              = "UPLOADED_TO_R2"
+	LifecycleR2Verified                = "R2_VERIFIED"
+	LifecycleCacheRefreshed            = "CACHE_REFRESHED"
+	LifecycleImmichScanQueued          = "IMMICH_SCAN_QUEUED"
+	LifecycleImmichProcessing          = "IMMICH_PROCESSING"
+	LifecycleImmichProcessingCompleted = "IMMICH_PROCESSING_COMPLETED"
+	LifecycleLocalCleanupPending       = "LOCAL_CLEANUP_PENDING"
+	LifecycleCompleted                 = "COMPLETED"
+	LifecycleFailed                    = "FAILED"
+)
+
+// Thumbnail processing status values exposed to API/frontend.
+const (
+	ThumbnailStatusUnknown    = "unknown"
+	ThumbnailStatusPending    = "pending"
+	ThumbnailStatusReady      = "ready"
+	ThumbnailStatusFailed     = "failed"
+	ThumbnailStatusUnverified = "unverified"
+)
+
+// Local staging cleanup status values exposed to API/frontend.
+const (
+	CleanupStatusNone      = "none"
+	CleanupStatusStaged    = "staged"
+	CleanupStatusPending   = "pending"
+	CleanupStatusCompleted = "completed"
+	CleanupStatusRetained  = "retained"
 )
 
 // Session represents an authenticated administrator session.
@@ -57,19 +99,50 @@ type UploadBatch struct {
 
 // UploadItem represents a single file within an upload batch.
 type UploadItem struct {
-	ID               string
-	BatchID          string
-	ObjectKey        string
-	OriginalFilename string
-	ContentType      string
-	DeclaredSize     int64
-	ActualSize       *int64
-	ETag             string
-	Status           string
-	ErrorMsg         string
-	ExpiresAt        time.Time
-	CreatedAt        time.Time
-	UpdatedAt        time.Time
+	ID                 string
+	BatchID            string
+	ObjectKey          string
+	OriginalFilename   string
+	ContentType        string
+	DeclaredSize       int64
+	ActualSize         *int64
+	ETag               string
+	Status             string
+	ErrorMsg           string
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	UploadMode         string
+	LifecycleState     string
+	LocalStagingPath   string
+	ChecksumSHA256     string
+	ChecksumMD5        string
+	ImmichAssetID      string
+	RetryCount         int
+	NextAttemptAt      *time.Time
+	CleanupEligibleAt  *time.Time
+	StagedAt           *time.Time
+	R2UploadedAt       *time.Time
+	R2VerifiedAt       *time.Time
+	CacheRefreshedAt   *time.Time
+	ScanQueuedAt       *time.Time
+	ImmichDiscoveredAt *time.Time
+	ImmichProcessedAt  *time.Time
+	CleanedUpAt        *time.Time
+	LastErrorDetail    string
+	ThumbnailStatus    string
+	LocalCleanupStatus string
+	ModTimeUnix        *int64
+}
+
+// LifecycleSummary holds aggregate counts of locally staged/processing upload items.
+type LifecycleSummary struct {
+	PendingFiles        int64
+	ProcessingFiles     int64
+	CleanupPendingFiles int64
+	RetainedFiles       int64
+	FailedFiles         int64
+	StagedBytes         int64
 }
 
 // GallerySyncState persists pending and historical gallery synchronization metadata.
@@ -192,7 +265,166 @@ INSERT OR IGNORE INTO gallery_sync_state (id, pending, updated_at) VALUES (1, 0,
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return err
 	}
+
+	// Idempotent schema extensions for local-first staging & lifecycle tracking.
+	migrations := []struct {
+		column string
+		ddl    string
+	}{
+		{"upload_mode", "TEXT NOT NULL DEFAULT 'remote'"},
+		{"lifecycle_state", "TEXT NOT NULL DEFAULT ''"},
+		{"local_staging_path", "TEXT NOT NULL DEFAULT ''"},
+		{"checksum_sha256", "TEXT NOT NULL DEFAULT ''"},
+		{"checksum_md5", "TEXT NOT NULL DEFAULT ''"},
+		{"immich_asset_id", "TEXT NOT NULL DEFAULT ''"},
+		{"retry_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"next_attempt_at", "INTEGER"},
+		{"cleanup_eligible_at", "INTEGER"},
+		{"staged_at", "INTEGER"},
+		{"r2_uploaded_at", "INTEGER"},
+		{"r2_verified_at", "INTEGER"},
+		{"cache_refreshed_at", "INTEGER"},
+		{"scan_queued_at", "INTEGER"},
+		{"immich_discovered_at", "INTEGER"},
+		{"immich_processed_at", "INTEGER"},
+		{"cleaned_up_at", "INTEGER"},
+		{"last_error_detail", "TEXT NOT NULL DEFAULT ''"},
+		{"thumbnail_status", "TEXT NOT NULL DEFAULT 'unknown'"},
+		{"local_cleanup_status", "TEXT NOT NULL DEFAULT 'none'"},
+		{"mod_time_unix", "INTEGER"},
+	}
+	existingCols, err := s.tableColumns(ctx, "upload_items")
+	if err != nil {
+		return err
+	}
+	for _, m := range migrations {
+		if existingCols[m.column] {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE upload_items ADD COLUMN %s %s;", m.column, m.ddl)
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("add column upload_items.%s: %w", m.column, err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_upload_items_lifecycle ON upload_items(lifecycle_state, next_attempt_at);`); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *Store) tableColumns(ctx context.Context, table string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			ctype   string
+			notnull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
+}
+
+const uploadItemSelectCols = `
+	id, batch_id, object_key, original_filename, content_type,
+	declared_size, actual_size, etag, status, error_msg,
+	expires_at, created_at, updated_at,
+	upload_mode, lifecycle_state, local_staging_path, checksum_sha256, checksum_md5,
+	immich_asset_id, retry_count, next_attempt_at, cleanup_eligible_at,
+	staged_at, r2_uploaded_at, r2_verified_at, cache_refreshed_at, scan_queued_at,
+	immich_discovered_at, immich_processed_at, cleaned_up_at,
+	last_error_detail, thumbnail_status, local_cleanup_status, mod_time_unix`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanUploadItem(sc rowScanner) (UploadItem, error) {
+	var (
+		item         UploadItem
+		actualSz     sql.NullInt64
+		exp, c, u    int64
+		nextAtt      sql.NullInt64
+		cleanupElig  sql.NullInt64
+		stagedAt     sql.NullInt64
+		r2UpAt       sql.NullInt64
+		r2VerAt      sql.NullInt64
+		cacheRefAt   sql.NullInt64
+		scanQueuedAt sql.NullInt64
+		immichDiscAt sql.NullInt64
+		immichProcAt sql.NullInt64
+		cleanedAt    sql.NullInt64
+		modTimeUnix  sql.NullInt64
+	)
+	if err := sc.Scan(
+		&item.ID, &item.BatchID, &item.ObjectKey, &item.OriginalFilename, &item.ContentType,
+		&item.DeclaredSize, &actualSz, &item.ETag, &item.Status, &item.ErrorMsg,
+		&exp, &c, &u,
+		&item.UploadMode, &item.LifecycleState, &item.LocalStagingPath, &item.ChecksumSHA256, &item.ChecksumMD5,
+		&item.ImmichAssetID, &item.RetryCount, &nextAtt, &cleanupElig,
+		&stagedAt, &r2UpAt, &r2VerAt, &cacheRefAt, &scanQueuedAt,
+		&immichDiscAt, &immichProcAt, &cleanedAt,
+		&item.LastErrorDetail, &item.ThumbnailStatus, &item.LocalCleanupStatus, &modTimeUnix,
+	); err != nil {
+		return UploadItem{}, err
+	}
+	if actualSz.Valid {
+		v := actualSz.Int64
+		item.ActualSize = &v
+	}
+	item.ExpiresAt = time.Unix(exp, 0).UTC()
+	item.CreatedAt = time.Unix(c, 0).UTC()
+	item.UpdatedAt = time.Unix(u, 0).UTC()
+	item.NextAttemptAt = nullInt64ToTime(nextAtt)
+	item.CleanupEligibleAt = nullInt64ToTime(cleanupElig)
+	item.StagedAt = nullInt64ToTime(stagedAt)
+	item.R2UploadedAt = nullInt64ToTime(r2UpAt)
+	item.R2VerifiedAt = nullInt64ToTime(r2VerAt)
+	item.CacheRefreshedAt = nullInt64ToTime(cacheRefAt)
+	item.ScanQueuedAt = nullInt64ToTime(scanQueuedAt)
+	item.ImmichDiscoveredAt = nullInt64ToTime(immichDiscAt)
+	item.ImmichProcessedAt = nullInt64ToTime(immichProcAt)
+	item.CleanedUpAt = nullInt64ToTime(cleanedAt)
+	if modTimeUnix.Valid {
+		v := modTimeUnix.Int64
+		item.ModTimeUnix = &v
+	}
+	if item.UploadMode == "" {
+		item.UploadMode = UploadModeRemote
+	}
+	if item.ThumbnailStatus == "" {
+		item.ThumbnailStatus = ThumbnailStatusUnknown
+	}
+	if item.LocalCleanupStatus == "" {
+		item.LocalCleanupStatus = CleanupStatusNone
+	}
+	return item, nil
+}
+
+func nullInt64ToTime(n sql.NullInt64) *time.Time {
+	if !n.Valid {
+		return nil
+	}
+	t := time.Unix(n.Int64, 0).UTC()
+	return &t
+}
+
+func timeToAnyUnix(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UTC().Unix()
 }
 
 // CreateSession stores a new session record.
@@ -264,18 +496,32 @@ VALUES (?, ?, ?, ?, NULL)`,
 INSERT INTO upload_items (
 	id, batch_id, object_key, original_filename, content_type,
 	declared_size, actual_size, etag, status, error_msg,
-	expires_at, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, NULL, '', ?, '', ?, ?, ?)`)
+	expires_at, created_at, updated_at,
+	upload_mode, lifecycle_state, thumbnail_status, local_cleanup_status
+) VALUES (?, ?, ?, ?, ?, ?, NULL, '', ?, '', ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 
 	for _, item := range batch.Items {
+		mode := item.UploadMode
+		if mode == "" {
+			mode = UploadModeRemote
+		}
+		thumbStatus := item.ThumbnailStatus
+		if thumbStatus == "" {
+			thumbStatus = ThumbnailStatusUnknown
+		}
+		cleanStatus := item.LocalCleanupStatus
+		if cleanStatus == "" {
+			cleanStatus = CleanupStatusNone
+		}
 		if _, err := stmt.ExecContext(ctx,
 			item.ID, batch.ID, item.ObjectKey, item.OriginalFilename, item.ContentType,
 			item.DeclaredSize, item.Status,
 			item.ExpiresAt.UTC().Unix(), item.CreatedAt.UTC().Unix(), item.UpdatedAt.UTC().Unix(),
+			mode, item.LifecycleState, thumbStatus, cleanStatus,
 		); err != nil {
 			return err
 		}
@@ -310,9 +556,7 @@ FROM upload_batches WHERE id = ?`, batchID,
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, batch_id, object_key, original_filename, content_type,
-       declared_size, actual_size, etag, status, error_msg,
-       expires_at, created_at, updated_at
+SELECT `+uploadItemSelectCols+`
 FROM upload_items
 WHERE batch_id = ?
 ORDER BY created_at ASC, id ASC`, batchID)
@@ -322,31 +566,46 @@ ORDER BY created_at ASC, id ASC`, batchID)
 	defer rows.Close()
 
 	for rows.Next() {
-		var (
-			item      UploadItem
-			actualSz  sql.NullInt64
-			exp, c, u int64
-		)
-		if err := rows.Scan(
-			&item.ID, &item.BatchID, &item.ObjectKey, &item.OriginalFilename, &item.ContentType,
-			&item.DeclaredSize, &actualSz, &item.ETag, &item.Status, &item.ErrorMsg,
-			&exp, &c, &u,
-		); err != nil {
+		item, err := scanUploadItem(rows)
+		if err != nil {
 			return nil, err
 		}
-		if actualSz.Valid {
-			v := actualSz.Int64
-			item.ActualSize = &v
-		}
-		item.ExpiresAt = time.Unix(exp, 0).UTC()
-		item.CreatedAt = time.Unix(c, 0).UTC()
-		item.UpdatedAt = time.Unix(u, 0).UTC()
 		batch.Items = append(batch.Items, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return &batch, nil
+}
+
+// GetUploadItem retrieves a single upload item by its upload ID.
+func (s *Store) GetUploadItem(ctx context.Context, itemID string) (*UploadItem, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT `+uploadItemSelectCols+`
+FROM upload_items WHERE id = ?`, itemID)
+	item, err := scanUploadItem(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+// GetUploadItemByBatchAndID retrieves a single upload item ensuring it belongs to batchID.
+func (s *Store) GetUploadItemByBatchAndID(ctx context.Context, batchID, itemID string) (*UploadItem, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT `+uploadItemSelectCols+`
+FROM upload_items WHERE batch_id = ? AND id = ?`, batchID, itemID)
+	item, err := scanUploadItem(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
 }
 
 // UpdateUploadItem updates the verification result and status of a single item.
@@ -362,6 +621,137 @@ WHERE id = ?`,
 		actualSz, item.ETag, item.Status, item.ErrorMsg, item.UpdatedAt.UTC().Unix(), item.ID,
 	)
 	return err
+}
+
+// UpdateUploadItemLifecycle persists full local-first lifecycle state and metadata for an item.
+func (s *Store) UpdateUploadItemLifecycle(ctx context.Context, item UploadItem) error {
+	var actualSz any
+	if item.ActualSize != nil {
+		actualSz = *item.ActualSize
+	}
+	var modTime any
+	if item.ModTimeUnix != nil {
+		modTime = *item.ModTimeUnix
+	}
+	mode := item.UploadMode
+	if mode == "" {
+		mode = UploadModeRemote
+	}
+	thumb := item.ThumbnailStatus
+	if thumb == "" {
+		thumb = ThumbnailStatusUnknown
+	}
+	clean := item.LocalCleanupStatus
+	if clean == "" {
+		clean = CleanupStatusNone
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE upload_items
+SET actual_size = ?, etag = ?, status = ?, error_msg = ?, updated_at = ?,
+    upload_mode = ?, lifecycle_state = ?, local_staging_path = ?,
+    checksum_sha256 = ?, checksum_md5 = ?, immich_asset_id = ?,
+    retry_count = ?, next_attempt_at = ?, cleanup_eligible_at = ?,
+    staged_at = ?, r2_uploaded_at = ?, r2_verified_at = ?,
+    cache_refreshed_at = ?, scan_queued_at = ?,
+    immich_discovered_at = ?, immich_processed_at = ?, cleaned_up_at = ?,
+    last_error_detail = ?, thumbnail_status = ?, local_cleanup_status = ?,
+    mod_time_unix = ?
+WHERE id = ?`,
+		actualSz, item.ETag, item.Status, item.ErrorMsg, item.UpdatedAt.UTC().Unix(),
+		mode, item.LifecycleState, item.LocalStagingPath,
+		item.ChecksumSHA256, item.ChecksumMD5, item.ImmichAssetID,
+		item.RetryCount, timeToAnyUnix(item.NextAttemptAt), timeToAnyUnix(item.CleanupEligibleAt),
+		timeToAnyUnix(item.StagedAt), timeToAnyUnix(item.R2UploadedAt), timeToAnyUnix(item.R2VerifiedAt),
+		timeToAnyUnix(item.CacheRefreshedAt), timeToAnyUnix(item.ScanQueuedAt),
+		timeToAnyUnix(item.ImmichDiscoveredAt), timeToAnyUnix(item.ImmichProcessedAt), timeToAnyUnix(item.CleanedUpAt),
+		item.LastErrorDetail, thumb, clean,
+		modTime, item.ID,
+	)
+	return err
+}
+
+// ListItemsByLifecycleStates returns items currently in any of the given lifecycle states
+// whose next_attempt_at is NULL or <= readyBefore.
+func (s *Store) ListItemsByLifecycleStates(ctx context.Context, states []string, readyBefore time.Time, limit int) ([]UploadItem, error) {
+	if len(states) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	placeholders := make([]string, len(states))
+	args := make([]any, 0, len(states)+2)
+	for i, st := range states {
+		placeholders[i] = "?"
+		args = append(args, st)
+	}
+	args = append(args, readyBefore.UTC().Unix(), limit)
+
+	query := `
+SELECT ` + uploadItemSelectCols + `
+FROM upload_items
+WHERE lifecycle_state IN (` + strings.Join(placeholders, ",") + `)
+  AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+ORDER BY COALESCE(next_attempt_at, updated_at) ASC, created_at ASC
+LIMIT ?`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []UploadItem
+	for rows.Next() {
+		item, err := scanUploadItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+// CountLifecycleSummary aggregates counts for active local-first upload lifecycle states.
+func (s *Store) CountLifecycleSummary(ctx context.Context) (LifecycleSummary, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT lifecycle_state, local_cleanup_status, COUNT(*), COALESCE(SUM(COALESCE(actual_size, declared_size)), 0)
+FROM upload_items
+WHERE upload_mode = ?
+GROUP BY lifecycle_state, local_cleanup_status`, UploadModeLocal)
+	if err != nil {
+		return LifecycleSummary{}, err
+	}
+	defer rows.Close()
+
+	var sum LifecycleSummary
+	for rows.Next() {
+		var (
+			state       string
+			cleanStatus string
+			count       int64
+			totalBytes  int64
+		)
+		if err := rows.Scan(&state, &cleanStatus, &count, &totalBytes); err != nil {
+			return LifecycleSummary{}, err
+		}
+		if cleanStatus == CleanupStatusStaged || cleanStatus == CleanupStatusPending || cleanStatus == CleanupStatusRetained {
+			sum.StagedBytes += totalBytes
+		}
+		switch state {
+		case LifecycleReceived, LifecycleStaging, LifecycleStagedLocally, LifecycleUploadingToR2, LifecycleUploadedToR2:
+			sum.PendingFiles += count
+		case LifecycleR2Verified, LifecycleCacheRefreshed, LifecycleImmichScanQueued, LifecycleImmichProcessing, LifecycleImmichProcessingCompleted:
+			sum.ProcessingFiles += count
+		case LifecycleLocalCleanupPending:
+			sum.CleanupPendingFiles += count
+		case LifecycleFailed:
+			sum.FailedFiles += count
+		}
+		if cleanStatus == CleanupStatusRetained {
+			sum.RetainedFiles += count
+		}
+	}
+	return sum, rows.Err()
 }
 
 // UpdateUploadBatchStatus updates a batch's status and optional completed timestamp.
@@ -417,14 +807,12 @@ WHERE id = ?`,
 // ListExpiredPendingItems returns pending items whose presigned URL has expired.
 func (s *Store) ListExpiredPendingItems(ctx context.Context, now time.Time, limit int) ([]UploadItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, batch_id, object_key, original_filename, content_type,
-       declared_size, actual_size, etag, status, error_msg,
-       expires_at, created_at, updated_at
+SELECT `+uploadItemSelectCols+`
 FROM upload_items
-WHERE status = ? AND expires_at <= ?
+WHERE status = ? AND upload_mode = ? AND expires_at <= ?
 ORDER BY expires_at ASC
 LIMIT ?`,
-		ItemStatusPending, now.UTC().Unix(), limit,
+		ItemStatusPending, UploadModeRemote, now.UTC().Unix(), limit,
 	)
 	if err != nil {
 		return nil, err
@@ -433,25 +821,10 @@ LIMIT ?`,
 
 	var items []UploadItem
 	for rows.Next() {
-		var (
-			item      UploadItem
-			actualSz  sql.NullInt64
-			exp, c, u int64
-		)
-		if err := rows.Scan(
-			&item.ID, &item.BatchID, &item.ObjectKey, &item.OriginalFilename, &item.ContentType,
-			&item.DeclaredSize, &actualSz, &item.ETag, &item.Status, &item.ErrorMsg,
-			&exp, &c, &u,
-		); err != nil {
+		item, err := scanUploadItem(rows)
+		if err != nil {
 			return nil, err
 		}
-		if actualSz.Valid {
-			v := actualSz.Int64
-			item.ActualSize = &v
-		}
-		item.ExpiresAt = time.Unix(exp, 0).UTC()
-		item.CreatedAt = time.Unix(c, 0).UTC()
-		item.UpdatedAt = time.Unix(u, 0).UTC()
 		items = append(items, item)
 	}
 	return items, rows.Err()

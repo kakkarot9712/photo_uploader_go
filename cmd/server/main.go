@@ -23,6 +23,7 @@ import (
 	"photo-vault/internal/gallery"
 	"photo-vault/internal/handler"
 	"photo-vault/internal/server"
+	"photo-vault/internal/staging"
 	"photo-vault/internal/storage"
 	"photo-vault/internal/store"
 	"photo-vault/internal/upload"
@@ -122,14 +123,15 @@ func runServer() error {
 	}
 
 	rcloneClient := gallery.NewRcloneClient(gallery.RcloneConfig{
-		BaseURL:   cfg.RcloneRCURL,
-		Username:  cfg.RcloneRCUsername,
-		Password:  cfg.RcloneRCPassword,
-		MountPath: cfg.RcloneMountPath,
-		VFSName:   cfg.RcloneVFSName,
-		R2Prefix:  cfg.R2Prefix,
-		Timeout:   cfg.HTTPRequestTimeout,
-		Logger:    logger,
+		BaseURL:      cfg.RcloneRCURL,
+		Username:     cfg.RcloneRCUsername,
+		Password:     cfg.RcloneRCPassword,
+		MountPath:    cfg.RcloneMountPath,
+		MergerFSPath: cfg.MergerFSMountPath,
+		VFSName:      cfg.RcloneVFSName,
+		R2Prefix:     cfg.R2Prefix,
+		Timeout:      cfg.HTTPRequestTimeout,
+		Logger:       logger,
 	})
 
 	immichClient := gallery.NewImmichClient(gallery.ImmichConfig{
@@ -156,6 +158,51 @@ func runServer() error {
 		AllowedMIMETypes:   cfg.AllowedMIMETypes,
 		UsageCacheTTL:      cfg.StorageUsageCacheTTL,
 	})
+
+	var localPipeline *upload.LocalPipeline
+	if cfg.LocalStagingEnabled {
+		stagingMgr, err := staging.NewManager(staging.Config{
+			StagingPath:      cfg.LocalStagingPath,
+			TempPath:         cfg.LocalStagingTempPath,
+			MaxSizeBytes:     cfg.LocalStagingMaxSizeBytes(),
+			MinFreeBytes:     cfg.LocalStagingMinFreeBytes(),
+			MaxFileSizeBytes: cfg.MaxUploadSizeBytes(),
+			MaxConcurrent:    cfg.UploadWorkerConcurrency,
+			Logger:           logger,
+		})
+		if err != nil {
+			return fmt.Errorf("init local staging manager: %w", err)
+		}
+		if err := stagingMgr.EnsureDirs(); err != nil {
+			return fmt.Errorf("prepare local staging directories: %w", err)
+		}
+		localPipeline = upload.NewLocalPipeline(
+			st,
+			r2Store,
+			stagingMgr,
+			rcloneClient,
+			immichClient,
+			syncWorker,
+			uploadSvc.InvalidateUsageCache,
+			logger,
+			upload.PipelineConfig{
+				ExternalLibraryPath: cfg.ImmichExternalLibraryPath,
+				PollInterval:        cfg.ImmichProcessingPollInterval,
+				ProcessingTimeout:   cfg.ImmichProcessingTimeout,
+				CleanupInterval:     cfg.StagingCleanupInterval,
+				CleanupGracePeriod:  cfg.StagingCleanupGracePeriod,
+				Concurrency:         cfg.UploadWorkerConcurrency,
+			},
+		)
+		uploadSvc.SetLocalStaging(stagingMgr, localPipeline)
+		localPipeline.Start(ctx)
+		logger.Info("local-first staging enabled",
+			slog.String("staging_path", cfg.LocalStagingPath),
+			slog.String("temp_path", cfg.LocalStagingTempPath),
+			slog.Int64("max_size_mb", cfg.LocalStagingMaxSizeMB),
+			slog.Int64("min_free_mb", cfg.LocalStagingMinFreeMB),
+		)
+	}
 
 	// Lightweight background reconciliation for expired pending uploads & sessions.
 	reconcileDone := make(chan struct{})
@@ -239,6 +286,9 @@ func runServer() error {
 
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("http server graceful shutdown error", slog.String("error", err.Error()))
+	}
+	if localPipeline != nil {
+		localPipeline.Stop(shutdownCtx)
 	}
 	syncWorker.Stop(shutdownCtx)
 	select {

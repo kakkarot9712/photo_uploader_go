@@ -1,0 +1,455 @@
+package upload
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"photo-vault/internal/gallery"
+	"photo-vault/internal/staging"
+	"photo-vault/internal/storage"
+	"photo-vault/internal/store"
+)
+
+type localMemStorage struct {
+	*memStorage
+	putErr  error
+	headErr error
+	putFn   func(key string, data []byte, sha256Hex string) (string, map[string]string)
+}
+
+func (l *localMemStorage) PutFile(_ context.Context, key, filePath, contentType string, size int64, sha256Hex string) (*storage.PutFileResult, error) {
+	if l.putErr != nil {
+		return nil, l.putErr
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, err
+	}
+	etag := "0123456789abcdef0123456789abcdef-2" // simulate multipart ETag (not MD5!)
+	meta := map[string]string{"sha256": sha256Hex}
+	if l.putFn != nil {
+		etag, meta = l.putFn(key, data, sha256Hex)
+	}
+	l.mu.Lock()
+	l.objects[key] = memObject{
+		data:        data,
+		contentType: contentType,
+		etag:        etag,
+		modTime:     time.Now().UTC(),
+	}
+	l.mu.Unlock()
+	_ = meta
+	return &storage.PutFileResult{ETag: etag, Size: int64(len(data))}, nil
+}
+
+func (l *localMemStorage) HeadObject(ctx context.Context, key string) (*storage.ObjectInfo, error) {
+	if l.headErr != nil {
+		return nil, l.headErr
+	}
+	info, err := l.memStorage.HeadObject(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	obj := l.objects[key]
+	l.mu.Unlock()
+	sum := sha256.Sum256(obj.data)
+	info.Metadata = map[string]string{"sha256": hex.EncodeToString(sum[:])}
+	return info, nil
+}
+
+type fakeMounts struct {
+	mu           sync.Mutex
+	rcloneMount  string
+	mergerFSMnt  string
+	checkErr     error
+	refreshErr   error
+	mergerFSErr  error
+	refreshCalls int
+}
+
+func (f *fakeMounts) CheckAvailable(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.checkErr
+}
+
+func (f *fakeMounts) Refresh(_ context.Context, _ []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshCalls++
+	return f.refreshErr
+}
+
+func (f *fakeMounts) CheckMergerFSHealth(_ context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.mergerFSErr
+}
+
+func (f *fakeMounts) ConfirmObjectReadable(_ context.Context, mountRoot, objectKey string, expectedSize int64) (os.FileInfo, error) {
+	full := filepath.Join(mountRoot, filepath.FromSlash(objectKey))
+	fi, err := os.Stat(full)
+	if err != nil {
+		return nil, err
+	}
+	if expectedSize > 0 && fi.Size() != expectedSize {
+		return nil, errors.New("size mismatch on mount")
+	}
+	return fi, nil
+}
+
+func (f *fakeMounts) MountPath() string    { return f.rcloneMount }
+func (f *fakeMounts) MergerFSPath() string { return f.mergerFSMnt }
+
+type fakeImmichInspector struct {
+	mu           sync.Mutex
+	asset        *gallery.AssetDetail
+	thumbOK      bool
+	thumbSupport bool
+	prevOK       bool
+	prevSupport  bool
+}
+
+func (f *fakeImmichInspector) FindAssetByObjectKey(_ context.Context, _, _ string) (*gallery.AssetDetail, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.asset == nil {
+		return nil, nil
+	}
+	cp := *f.asset
+	return &cp, nil
+}
+
+func (f *fakeImmichInspector) GetAsset(_ context.Context, _ string) (*gallery.AssetDetail, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.asset == nil {
+		return nil, nil
+	}
+	cp := *f.asset
+	return &cp, nil
+}
+
+func (f *fakeImmichInspector) CheckThumbnailAvailable(_ context.Context, _, size string) (bool, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if size == "preview" {
+		return f.prevOK, f.prevSupport, nil
+	}
+	return f.thumbOK, f.thumbSupport, nil
+}
+
+type noopScheduler struct {
+	mu    sync.Mutex
+	calls int
+	err   error
+	keys  []string
+}
+
+func (n *noopScheduler) RequestSync(_ context.Context, _ string, keys []string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.calls++
+	if n.err != nil {
+		return n.err
+	}
+	n.keys = append(n.keys, keys...)
+	return nil
+}
+
+func setupLocalEnv(t *testing.T) (*store.Store, *Service, *LocalPipeline, *localMemStorage, *staging.Manager, *fakeMounts, *fakeImmichInspector, *noopScheduler, string, string) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	root := t.TempDir()
+	stageDir := filepath.Join(root, "staging")
+	tempDir := filepath.Join(root, "tmp")
+	rcloneDir := filepath.Join(root, "rclone")
+	unionDir := filepath.Join(root, "union")
+	for _, d := range []string{stageDir, tempDir, rcloneDir, unionDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	obj := &localMemStorage{memStorage: newMemStorage("")}
+	gal := &noopScheduler{}
+	mgr, err := staging.NewManager(staging.Config{
+		StagingPath:      stageDir,
+		TempPath:         tempDir,
+		MaxSizeBytes:     50 * 1024 * 1024,
+		MinFreeBytes:     0,
+		MaxFileSizeBytes: 50 * 1024 * 1024,
+		MaxConcurrent:    2,
+		Logger:           logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	mounts := &fakeMounts{rcloneMount: rcloneDir, mergerFSMnt: unionDir}
+	immich := &fakeImmichInspector{thumbSupport: true, prevSupport: true}
+
+	svc := NewService(st, obj, gal, logger, Config{
+		MaxUploadSizeBytes: 50 * 1024 * 1024,
+		MaxBatchSize:       10,
+		MaxStorageBytes:    100 * 1024 * 1024,
+		PresignedURLTTL:    10 * time.Minute,
+		AllowedMIMETypes:   []string{"image/jpeg", "image/png"},
+	})
+	pipe := NewLocalPipeline(st, obj, mgr, mounts, immich, gal, svc.InvalidateUsageCache, logger, PipelineConfig{
+		ExternalLibraryPath: "/external/photos",
+		PollInterval:        time.Second,
+		ProcessingTimeout:   5 * time.Second,
+		CleanupInterval:     time.Minute,
+		CleanupGracePeriod:  0,
+		Concurrency:         2,
+		BaseRetry:           time.Millisecond,
+		MaxRetry:            time.Millisecond * 10,
+		MaxR2Retries:        2,
+	})
+	svc.SetLocalStaging(mgr, pipe)
+	return st, svc, pipe, obj, mgr, mounts, immich, gal, rcloneDir, unionDir
+}
+
+func makeJPEG(n int) []byte {
+	b := make([]byte, n)
+	copy(b, []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F'})
+	return b
+}
+
+func TestLocalPipelineFullHappyPath(t *testing.T) {
+	ctx := context.Background()
+	st, svc, pipe, obj, mgr, mounts, immich, gal, rcloneDir, unionDir := setupLocalEnv(t)
+
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	pipe.SetClock(func() time.Time { return now })
+	svc.SetClock(func() time.Time { return now })
+
+	data := makeJPEG(2048)
+	batch, err := svc.CreateBatchWithMode(ctx, []CreateFileRequest{
+		{Filename: "IMG_001.jpg", ContentType: "image/jpeg", Size: int64(len(data))},
+	}, store.UploadModeLocal)
+	if err != nil {
+		t.Fatalf("CreateBatchWithMode failed: %v", err)
+	}
+	f := batch.Files[0]
+	if f.LocalUploadURL == "" {
+		t.Fatalf("expected LocalUploadURL for local upload mode")
+	}
+
+	view, err := svc.StageItemContent(ctx, batch.BatchID, f.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data)))
+	if err != nil {
+		t.Fatalf("StageItemContent failed: %v", err)
+	}
+	if view.LifecycleState != store.LifecycleStagedLocally {
+		t.Fatalf("expected STAGED_LOCALLY, got %s", view.LifecycleState)
+	}
+
+	// Duplicate StageItemContent is idempotent.
+	dupView, err := svc.StageItemContent(ctx, batch.BatchID, f.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data)))
+	if err != nil || dupView.LifecycleState != store.LifecycleStagedLocally {
+		t.Fatalf("expected idempotent StageItemContent response, got %v, %v", dupView, err)
+	}
+
+	// Populate fake rclone and union mount files so mount confirmation succeeds.
+	for _, mnt := range []string{rcloneDir, unionDir} {
+		dst := filepath.Join(mnt, filepath.FromSlash(f.ObjectKey))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Tick 1: STAGED_LOCALLY -> UPLOADING_TO_R2 -> UPLOADED_TO_R2 -> R2_VERIFIED (multipart ETag allowed!)
+	pipe.RunOnce(ctx)
+	item, _ := st.GetUploadItem(ctx, f.UploadID)
+	if item.LifecycleState != store.LifecycleR2Verified {
+		t.Fatalf("expected R2_VERIFIED, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
+	}
+	if item.Status != store.ItemStatusCompleted {
+		t.Fatalf("expected ItemStatusCompleted once R2 verified, got %s", item.Status)
+	}
+
+	// Tick 2: R2_VERIFIED -> CACHE_REFRESHED -> IMMICH_SCAN_QUEUED
+	pipe.RunOnce(ctx)
+	item, _ = st.GetUploadItem(ctx, f.UploadID)
+	if item.LifecycleState != store.LifecycleImmichScanQueued {
+		t.Fatalf("expected IMMICH_SCAN_QUEUED, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
+	}
+	if gal.calls != 1 || mounts.refreshCalls != 1 {
+		t.Fatalf("expected 1 scan & 1 targeted refresh, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
+	}
+
+	// Simulate Immich asset discovery & completed metadata/thumbnails/previews.
+	immich.asset = &gallery.AssetDetail{
+		ID:               "immich-asset-123",
+		OriginalFileName: filepath.Base(f.ObjectKey),
+		OriginalPath:     "/external/photos/" + f.ObjectKey,
+		HasMetadata:      true,
+		Thumbhash:        "abc123thumbhash",
+	}
+	immich.thumbOK = true
+	immich.prevOK = true
+
+	// Tick 3: IMMICH_SCAN_QUEUED -> IMMICH_PROCESSING -> LOCAL_CLEANUP_PENDING
+	now = now.Add(2 * time.Second)
+	pipe.RunOnce(ctx)
+	item, _ = st.GetUploadItem(ctx, f.UploadID)
+	if item.LifecycleState != store.LifecycleLocalCleanupPending {
+		t.Fatalf("expected LOCAL_CLEANUP_PENDING, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
+	}
+	if item.ImmichAssetID != "immich-asset-123" || item.ThumbnailStatus != store.ThumbnailStatusReady {
+		t.Fatalf("unexpected immich fields: id=%s thumb=%s", item.ImmichAssetID, item.ThumbnailStatus)
+	}
+
+	// Tick 4: LOCAL_CLEANUP_PENDING -> COMPLETED (local file deleted, R2 + union intact!)
+	now = now.Add(1 * time.Second)
+	pipe.RunOnce(ctx)
+	item, _ = st.GetUploadItem(ctx, f.UploadID)
+	if item.LifecycleState != store.LifecycleCompleted {
+		t.Fatalf("expected COMPLETED, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
+	}
+	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, 0); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected local staged file removed, err=%v", err)
+	}
+	if _, err := obj.HeadObject(ctx, f.ObjectKey); err != nil {
+		t.Fatalf("R2 original must never be deleted by staging cleanup: %v", err)
+	}
+}
+
+func TestLocalPipelineRetainsFileOnFailuresAndTimeouts(t *testing.T) {
+	ctx := context.Background()
+	st, svc, pipe, obj, mgr, mounts, immich, gal, rcloneDir, _ := setupLocalEnv(t)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	pipe.SetClock(func() time.Time { return now })
+	svc.SetClock(func() time.Time { return now })
+
+	data := makeJPEG(1024)
+	batch, _ := svc.CreateBatchWithMode(ctx, []CreateFileRequest{
+		{Filename: "IMG_002.jpg", ContentType: "image/jpeg", Size: int64(len(data))},
+	}, store.UploadModeLocal)
+	f := batch.Files[0]
+	_, err := svc.StageItemContent(ctx, batch.BatchID, f.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. R2 upload failure keeps staged file.
+	obj.putErr = errors.New("r2 transient outage")
+	pipe.RunOnce(ctx)
+	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
+		t.Fatalf("staged file must be retained on R2 upload failure: %v", err)
+	}
+	obj.putErr = nil
+
+	// Advance clock and recover from UPLOADING_TO_R2 -> R2_VERIFIED.
+	now = now.Add(time.Second)
+	pipe.RunOnce(ctx)
+	item, _ := st.GetUploadItem(ctx, f.UploadID)
+	if item.LifecycleState != store.LifecycleR2Verified {
+		t.Fatalf("expected recovery to R2_VERIFIED, got %s", item.LifecycleState)
+	}
+
+	// 2. Unhealthy mergerfs mount blocks Immich scan submission.
+	dst := filepath.Join(rcloneDir, filepath.FromSlash(f.ObjectKey))
+	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+	_ = os.WriteFile(dst, data, 0o644)
+	mounts.mergerFSErr = errors.New("mergerfs empty")
+	pipe.RunOnce(ctx)
+	if gal.calls != 0 {
+		t.Fatalf("must not trigger Immich scan when mergerfs mount is unhealthy")
+	}
+	mounts.mergerFSErr = nil
+
+	// Proceed to IMMICH_SCAN_QUEUED.
+	now = now.Add(time.Second)
+	pipe.RunOnce(ctx)
+	item, _ = st.GetUploadItem(ctx, f.UploadID)
+	if item.LifecycleState != store.LifecycleImmichScanQueued {
+		t.Fatalf("expected IMMICH_SCAN_QUEUED, got %s", item.LifecycleState)
+	}
+
+	// 3. Immich processing timeout MUST retain local staged file (never delete).
+	immich.asset = nil
+	now = now.Add(10 * time.Minute)
+	pipe.RunOnce(ctx)
+	item, _ = st.GetUploadItem(ctx, f.UploadID)
+	if item.ThumbnailStatus != store.ThumbnailStatusUnverified || item.LocalCleanupStatus != store.CleanupStatusRetained {
+		t.Fatalf("expected unverified/retained after timeout, got thumb=%s cleanup=%s", item.ThumbnailStatus, item.LocalCleanupStatus)
+	}
+	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
+		t.Fatalf("staged file must never be deleted on processing timeout: %v", err)
+	}
+}
+
+func TestLocalPipelineRetainsWhenR2UnavailableDuringCleanup(t *testing.T) {
+	ctx := context.Background()
+	st, svc, pipe, obj, mgr, _, immich, _, rcloneDir, unionDir := setupLocalEnv(t)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	pipe.SetClock(func() time.Time { return now })
+	svc.SetClock(func() time.Time { return now })
+
+	data := makeJPEG(1024)
+	batch, _ := svc.CreateBatchWithMode(ctx, []CreateFileRequest{
+		{Filename: "IMG_003.jpg", ContentType: "image/jpeg", Size: int64(len(data))},
+	}, store.UploadModeLocal)
+	f := batch.Files[0]
+	_, _ = svc.StageItemContent(ctx, batch.BatchID, f.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data)))
+	for _, mnt := range []string{rcloneDir, unionDir} {
+		dst := filepath.Join(mnt, filepath.FromSlash(f.ObjectKey))
+		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+		_ = os.WriteFile(dst, data, 0o644)
+	}
+	immich.asset = &gallery.AssetDetail{
+		ID:           "asset-3",
+		OriginalPath: "/external/photos/" + f.ObjectKey,
+		HasMetadata:  true,
+		Thumbhash:    "hash",
+	}
+	immich.thumbOK = true
+	immich.prevOK = true
+
+	// Drive to LOCAL_CLEANUP_PENDING.
+	for i := 0; i < 3; i++ {
+		now = now.Add(2 * time.Second)
+		pipe.RunOnce(ctx)
+	}
+	item, _ := st.GetUploadItem(ctx, f.UploadID)
+	if item.LifecycleState != store.LifecycleLocalCleanupPending {
+		t.Fatalf("expected LOCAL_CLEANUP_PENDING, got %s", item.LifecycleState)
+	}
+
+	// Simulate R2 outage during cleanup check -> MUST retain local copy.
+	obj.headErr = errors.New("r2 unreachable")
+	now = now.Add(2 * time.Second)
+	pipe.RunOnce(ctx)
+	item, _ = st.GetUploadItem(ctx, f.UploadID)
+	if item.LocalCleanupStatus != store.CleanupStatusRetained {
+		t.Fatalf("expected retained cleanup status, got %s", item.LocalCleanupStatus)
+	}
+	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
+		t.Fatalf("local file must be retained when R2 unavailable during cleanup: %v", err)
+	}
+}

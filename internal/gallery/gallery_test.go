@@ -1393,3 +1393,85 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	}
 	t.Fatalf("condition not met within %v", timeout)
 }
+
+func TestImmichAssetInspectionAndThumbChecks(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			_, _ = w.Write([]byte(`{"assets":{"items":[{"id":"a1","originalFileName":"IMG_001.jpg","originalPath":"/external/photos/2026/12/IMG_001.jpg","isOffline":false,"isTrashed":false,"hasMetadata":true,"thumbhash":"abc"}]}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/assets/a1":
+			_, _ = w.Write([]byte(`{"id":"a1","originalFileName":"IMG_001.jpg","originalPath":"/external/photos/2026/12/IMG_001.jpg","isOffline":false,"isTrashed":false,"hasMetadata":true,"thumbhash":"abc"}`))
+		case r.Method == http.MethodHead && r.URL.Path == "/api/assets/a1/thumbnail":
+			if r.URL.Query().Get("size") == "preview" {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/assets/a1/thumbnail":
+			if r.URL.Query().Get("size") == "preview" {
+				_, _ = w.Write([]byte{0xFF, 0xD8, 0xFF})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodHead && r.URL.Path == "/api/assets/a2/thumbnail":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodHead && r.URL.Path == "/api/assets/a3/thumbnail":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	c := NewImmichClient(ImmichConfig{BaseURL: ts.URL, APIKey: "key", LibraryID: "lib"})
+	ctx := context.Background()
+
+	asset, err := c.FindAssetByObjectKey(ctx, "2026/12/IMG_001.jpg", "/external/photos")
+	if err != nil || asset == nil || asset.ID != "a1" || !asset.HasMetadata || asset.Thumbhash != "abc" {
+		t.Fatalf("unexpected FindAssetByObjectKey result: %+v, %v", asset, err)
+	}
+	if ok, sup, err := c.CheckThumbnailAvailable(ctx, "a1", "thumbnail"); err != nil || !sup || !ok {
+		t.Fatalf("expected thumbnail available, got ok=%v sup=%v err=%v", ok, sup, err)
+	}
+	// 405 HEAD must gracefully fall back to bounded GET.
+	if ok, sup, err := c.CheckThumbnailAvailable(ctx, "a1", "preview"); err != nil || !sup || !ok {
+		t.Fatalf("expected preview GET fallback available, got ok=%v sup=%v err=%v", ok, sup, err)
+	}
+	if ok, sup, err := c.CheckThumbnailAvailable(ctx, "a2", "thumbnail"); err != nil || !sup || ok {
+		t.Fatalf("expected thumbnail missing (404), got ok=%v sup=%v err=%v", ok, sup, err)
+	}
+	if ok, sup, err := c.CheckThumbnailAvailable(ctx, "a3", "thumbnail"); err != nil || sup || ok {
+		t.Fatalf("expected unsupported (403), got ok=%v sup=%v err=%v", ok, sup, err)
+	}
+}
+
+func TestCheckMergerFSHealth(t *testing.T) {
+	rcloneDir := t.TempDir()
+	unionDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rcloneDir, "photo.jpg"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mi := writeFakeMountInfo(t, unionDir, "fuse.mergerfs", "immich-union")
+
+	client := NewRcloneClient(RcloneConfig{
+		BaseURL:       "http://127.0.0.1:5572",
+		MountPath:     rcloneDir,
+		MergerFSPath:  unionDir,
+		MountInfoPath: mi,
+	})
+	// Unexpectedly empty mergerfs while rclone non-empty -> must fail health check!
+	if err := client.CheckMergerFSHealth(context.Background()); err == nil || !strings.Contains(err.Error(), "unexpectedly empty") {
+		t.Fatalf("expected unexpectedly empty mergerfs error, got %v", err)
+	}
+
+	// Populate union dir -> health check passes!
+	if err := os.WriteFile(filepath.Join(unionDir, "photo.jpg"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CheckMergerFSHealth(context.Background()); err != nil {
+		t.Fatalf("expected healthy mergerfs, got %v", err)
+	}
+	if fi, err := client.ConfirmObjectReadable(context.Background(), unionDir, "photo.jpg", 1); err != nil || fi.Size() != 1 {
+		t.Fatalf("ConfirmObjectReadable failed: %v, %v", fi, err)
+	}
+}

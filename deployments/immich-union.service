@@ -1,0 +1,29 @@
+[Unit]
+Description=Unified mergerfs mount for Immich (local staging priority over R2)
+Documentation=https://github.com/trapexit/mergerfs
+After=network-online.target rclone-mount.service
+Requires=rclone-mount.service
+Wants=network-online.target
+
+[Service]
+Type=forking
+ExecStartPre=/bin/mkdir -p /mnt/photo-staging /mnt/photo-staging-tmp /mnt/immich-union
+# Verify the underlying rclone mount is active before starting mergerfs.
+ExecStartPre=/usr/bin/mountpoint -q /mnt/immich-r2
+# IMPORTANT:
+# - First branch (/mnt/photo-staging) takes priority over R2 (/mnt/immich-r2)
+#   on both directory lookups and file open/read operations (category.search=ff).
+# - Read-only (ro) prevents Immich from modifying originals on either branch.
+# - Do NOT use cache.files=full/auto-full here; staging is local and short-lived,
+#   and stale kernel page cache can mask branch transitions after cleanup.
+# - Validate options against your installed mergerfs version (mergerfs -V).
+ExecStart=/usr/bin/mergerfs \
+    -o ro,allow_other,category.search=ff,use_ino,inodecalc=path-hash,fsname=immich-union \
+    /mnt/photo-staging:/mnt/immich-r2 \
+    /mnt/immich-union
+ExecStop=/bin/fusermount -uz /mnt/immich-union
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

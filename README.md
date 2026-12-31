@@ -70,13 +70,12 @@ Browser Upload Website
 ├── .agents/skills/photo-vault-dev/SKILL.md
 ├── AGENTS.md
 ├── .env.example
-├── Dockerfile                     # Multi-stage static ARM64 build
 └── Makefile
 ```
 
 ## Configuration
 
-Copy `.env.example` to `.env` (or pass environment variables directly in systemd/Docker):
+Copy `.env.example` to `.env` (or pass environment variables directly in systemd):
 
 ```bash
 cp .env.example .env
@@ -183,12 +182,6 @@ sudo cp deployments/photo-vault.service /etc/systemd/system/photo-vault.service
 sudo chmod 600 /etc/photo-vault/photo-vault.env
 sudo systemctl daemon-reload
 sudo systemctl enable --now photo-vault
-```
-
-### Docker (ARM64)
-
-```bash
-docker buildx build --platform linux/arm64 -t photo-vault:latest .
 ```
 
 ### Cross-Platform Frontend & Combined Build (`pnpm`)

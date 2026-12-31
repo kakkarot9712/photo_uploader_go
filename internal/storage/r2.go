@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -166,8 +167,9 @@ func (r *R2Store) HeadObject(ctx context.Context, key string) (*ObjectInfo, erro
 		return nil, err
 	}
 	out, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: aws.String(r.bucket),
-		Key:    aws.String(key),
+		Bucket:       aws.String(r.bucket),
+		Key:          aws.String(key),
+		ChecksumMode: types.ChecksumModeEnabled,
 	})
 	if err != nil {
 		if isNotFoundError(err) {
@@ -175,12 +177,61 @@ func (r *R2Store) HeadObject(ctx context.Context, key string) (*ObjectInfo, erro
 		}
 		return nil, fmt.Errorf("head object: %w", err)
 	}
+	var meta map[string]string
+	if len(out.Metadata) > 0 {
+		meta = make(map[string]string, len(out.Metadata))
+		for k, v := range out.Metadata {
+			meta[strings.ToLower(k)] = v
+		}
+	}
 	return &ObjectInfo{
-		Key:          key,
-		Size:         aws.ToInt64(out.ContentLength),
-		ETag:         strings.Trim(aws.ToString(out.ETag), `"`),
-		ContentType:  aws.ToString(out.ContentType),
-		LastModified: aws.ToTime(out.LastModified).UTC(),
+		Key:            key,
+		Size:           aws.ToInt64(out.ContentLength),
+		ETag:           strings.Trim(aws.ToString(out.ETag), `"`),
+		ContentType:    aws.ToString(out.ContentType),
+		LastModified:   aws.ToTime(out.LastModified).UTC(),
+		ChecksumSHA256: aws.ToString(out.ChecksumSHA256),
+		Metadata:       meta,
+	}, nil
+}
+
+// PutFile streams a local file directly to Cloudflare R2 without loading it into memory.
+// It stores the local SHA-256 hex digest in object metadata so HeadObject verification
+// can validate integrity reliably without assuming multipart ETags are MD5 or re-downloading
+// the object over the network.
+func (r *R2Store) PutFile(ctx context.Context, key, filePath, contentType string, size int64, sha256Hex string) (*PutFileResult, error) {
+	if err := ValidateKey(r.prefix, key); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("open staged file for R2 upload: %w", err)
+	}
+	defer f.Close()
+
+	input := &s3.PutObjectInput{
+		Bucket:        aws.String(r.bucket),
+		Key:           aws.String(key),
+		Body:          f,
+		ContentLength: aws.Int64(size),
+	}
+	if contentType != "" {
+		input.ContentType = aws.String(contentType)
+	}
+	if sha256Hex != "" {
+		input.Metadata = map[string]string{
+			"sha256": strings.ToLower(sha256Hex),
+		}
+	}
+
+	out, err := r.client.PutObject(ctx, input)
+	if err != nil {
+		return nil, fmt.Errorf("put object to R2: %w", err)
+	}
+	return &PutFileResult{
+		ETag:           strings.Trim(aws.ToString(out.ETag), `"`),
+		ChecksumSHA256: aws.ToString(out.ChecksumSHA256),
+		Size:           size,
 	}, nil
 }
 

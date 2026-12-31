@@ -33,6 +33,7 @@ type metaResponse struct {
 	MaxStorageBytes     int64    `json:"maxStorageBytes"`
 	AllowedMIMETypes    []string `json:"allowedMimeTypes"`
 	PresignedURLTTLSecs int64    `json:"presignedUrlTtlSeconds"`
+	LocalStagingEnabled bool     `json:"localStagingEnabled"`
 }
 
 // Get handles GET /api/v1/meta.
@@ -46,5 +47,6 @@ func (h *MetaHandler) Get(w http.ResponseWriter, _ *http.Request) {
 		MaxStorageBytes:     policy.MaxStorageBytes,
 		AllowedMIMETypes:    policy.AllowedMIMETypes,
 		PresignedURLTTLSecs: int64(policy.PresignedURLTTL.Seconds()),
+		LocalStagingEnabled: h.uploadSvc.LocalStagingEnabled(),
 	})
 }

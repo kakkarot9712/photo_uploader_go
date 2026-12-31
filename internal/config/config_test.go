@@ -176,3 +176,37 @@ func TestLoadFromLookupWildcardCORSAllowed(t *testing.T) {
 		t.Fatalf("unexpected CORSAllowedOrigins: %+v", cfg.CORSAllowedOrigins)
 	}
 }
+
+func TestLoadFromLookupLocalStagingValidation(t *testing.T) {
+	env := validEnv()
+	env["LOCAL_STAGING_ENABLED"] = "true"
+	env["LOCAL_STAGING_PATH"] = "/mnt/photo-staging"
+	env["LOCAL_STAGING_TEMP_PATH"] = "/mnt/photo-staging-tmp"
+	env["MERGERFS_MOUNT_PATH"] = "/mnt/immich-union"
+	env["IMMICH_EXTERNAL_LIBRARY_PATH"] = "/external/photos"
+	env["UPLOAD_WORKER_CONCURRENCY"] = "3"
+	cfg, err := LoadFromLookup(mapLookup(env))
+	if err != nil {
+		t.Fatalf("expected valid local staging config, got: %v", err)
+	}
+	if !cfg.LocalStagingEnabled || cfg.UploadWorkerConcurrency != 3 || cfg.MergerFSMountPath != "/mnt/immich-union" {
+		t.Fatalf("unexpected local staging config: %+v", cfg)
+	}
+
+	// Temp dir nested inside staging dir must be rejected (would leak partial uploads to mergerfs).
+	badNested := validEnv()
+	badNested["LOCAL_STAGING_ENABLED"] = "true"
+	badNested["LOCAL_STAGING_PATH"] = "/mnt/photo-staging"
+	badNested["LOCAL_STAGING_TEMP_PATH"] = "/mnt/photo-staging/tmp"
+	if _, err := LoadFromLookup(mapLookup(badNested)); err == nil || !strings.Contains(err.Error(), "not nested") {
+		t.Fatalf("expected nested temp path rejection, got %v", err)
+	}
+
+	// Relative path must be rejected.
+	badRel := validEnv()
+	badRel["LOCAL_STAGING_ENABLED"] = "true"
+	badRel["LOCAL_STAGING_PATH"] = "relative/staging"
+	if _, err := LoadFromLookup(mapLookup(badRel)); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("expected relative path rejection, got %v", err)
+	}
+}

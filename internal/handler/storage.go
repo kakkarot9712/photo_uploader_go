@@ -29,3 +29,14 @@ func (h *StorageHandler) Usage(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, report)
 }
+
+// Staging handles GET /api/v1/storage/staging.
+func (h *StorageHandler) Staging(w http.ResponseWriter, r *http.Request) {
+	report, err := h.uploadSvc.GetStagingStats(r.Context())
+	if err != nil {
+		h.logger.Error("staging stats calculation failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to read staging statistics")
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
