@@ -116,9 +116,69 @@ export interface StagingStatsPayload {
   unhealthyReason?: string;
 }
 
+export interface SystemMemoryStats {
+  totalBytes: number;
+  usedBytes: number;
+  availableBytes: number;
+  cachedBytes: number;
+  swapTotalBytes: number;
+  swapUsedBytes: number;
+}
+
+export interface ProcessMemoryStats {
+  found: boolean;
+  pid?: number;
+  processCount?: number;
+  rssBytes: number;
+  swapBytes: number;
+  threads: number;
+  deltaBytes: number;
+}
+
+export interface SelfMemoryStats {
+  pid: number;
+  rssBytes: number;
+  swapBytes: number;
+  goHeapAllocBytes: number;
+  goHeapInuseBytes: number;
+  goSysBytes: number;
+  goroutines: number;
+  deltaBytes: number;
+}
+
+export interface MemorySample {
+  ts: number;
+  mergerfsRssBytes: number;
+  rcloneRssBytes: number;
+  photoVaultRssBytes: number;
+  systemUsedBytes: number;
+}
+
+export interface MemorySnapshot {
+  supported: boolean;
+  sampledAt: string;
+  system: SystemMemoryStats;
+  photoVault: SelfMemoryStats;
+  mergerfs: ProcessMemoryStats;
+  rclone: ProcessMemoryStats;
+  history?: MemorySample[];
+  windowSeconds?: number;
+  leakWarning?: string;
+  unavailableMsg?: string;
+}
+
 export interface StagingStatusResponse {
   enabled: boolean;
   staging: StagingStatsPayload;
+  memory?: MemorySnapshot;
+}
+
+export interface MemoryFlushResponse {
+  ok: boolean;
+  freedGoHeapBytes: number;
+  rcloneCacheCleared: boolean;
+  rcloneError?: string;
+  memory?: MemorySnapshot;
 }
 
 export type BatchStatus = 'pending' | 'partial' | 'completed' | 'failed' | 'deleted';
@@ -171,6 +231,16 @@ export interface DownloadPhotoResponse {
 export interface DeletePhotoResponse {
   ok: boolean;
   photoId: string;
+  gallerySyncScheduled: boolean;
+  gallerySyncError?: string;
+}
+
+export interface DeleteFolderResponse {
+  ok: boolean;
+  folder: string;
+  deletedCount: number;
+  failedCount: number;
+  hasMore: boolean;
   gallerySyncScheduled: boolean;
   gallerySyncError?: string;
 }

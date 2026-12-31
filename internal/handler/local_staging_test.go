@@ -171,4 +171,34 @@ func TestLocalStagingEndpointsAndStreamingBodyLimit(t *testing.T) {
 	if !statsResp.Enabled || !statsResp.Staging.Healthy || statsResp.Staging.PendingFiles != 1 || statsResp.Staging.UsedBytes != int64(len(largeJPEG)) {
 		t.Fatalf("unexpected staging stats response: %+v", statsResp)
 	}
+	if statsResp.Memory == nil {
+		t.Fatalf("expected memory snapshot in staging stats response")
+	}
+
+	// Verify POST /api/v1/storage/memory/flush requires CSRF and returns fresh snapshot.
+	noCSRF = httptest.NewRequest(http.MethodPost, "/api/v1/storage/memory/flush", bytes.NewReader([]byte(`{}`)))
+	noCSRF.Header.Set("Authorization", "Bearer "+loginResp.SessionToken)
+	noCSRF.Header.Set("Content-Type", "application/json")
+	noCSRFRec = httptest.NewRecorder()
+	h.ServeHTTP(noCSRFRec, noCSRF)
+	if noCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 missing CSRF on memory flush, got %d", noCSRFRec.Code)
+	}
+
+	flushReq := httptest.NewRequest(http.MethodPost, "/api/v1/storage/memory/flush", bytes.NewReader([]byte(`{"clearRcloneCache":false}`)))
+	flushReq.Header.Set("Authorization", "Bearer "+loginResp.SessionToken)
+	flushReq.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
+	flushReq.Header.Set("Content-Type", "application/json")
+	flushRec := httptest.NewRecorder()
+	h.ServeHTTP(flushRec, flushReq)
+	if flushRec.Code != http.StatusOK {
+		t.Fatalf("memory flush failed: %d %s", flushRec.Code, flushRec.Body.String())
+	}
+	var flushResp upload.MemoryFlushResponse
+	if err := json.Unmarshal(flushRec.Body.Bytes(), &flushResp); err != nil {
+		t.Fatal(err)
+	}
+	if !flushResp.OK || flushResp.Memory == nil {
+		t.Fatalf("unexpected memory flush response: %+v", flushResp)
+	}
 }

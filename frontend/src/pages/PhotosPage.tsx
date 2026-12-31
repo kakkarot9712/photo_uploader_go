@@ -35,7 +35,12 @@ export function PhotosPage() {
   const currentCursor = cursorHistory[cursorHistory.length - 1] ?? '';
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [deleteTarget, setDeleteTarget] = useState<{ mode: 'single'; photo: PhotoView } | { mode: 'bulk'; ids: string[] } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { mode: 'single'; photo: PhotoView }
+    | { mode: 'bulk'; ids: string[] }
+    | { mode: 'folder'; folderPath: string }
+    | null
+  >(null);
   const [bulkDeleting, setBulkDeleting] = useState(false);
 
   const photosQuery = useQuery({
@@ -106,6 +111,43 @@ export function PhotosPage() {
     if (!deleteTarget) return;
     setBulkDeleting(true);
     try {
+      if (deleteTarget.mode === 'folder') {
+        const target = deleteTarget.folderPath;
+        try {
+          const res = await api.deleteFolder(target);
+          if (res.failedCount > 0) {
+            showToast(
+              `Deleted ${res.deletedCount} file${res.deletedCount === 1 ? '' : 's'} from "${folderLabel(target)}", ${res.failedCount} failed.`,
+              'warning',
+            );
+          } else if (res.hasMore) {
+            showToast(
+              `Deleted ${res.deletedCount} files from "${folderLabel(target)}". Delete again to remove remaining files.`,
+              'warning',
+            );
+          } else {
+            showToast(
+              `Deleted folder "${folderLabel(target)}" (${res.deletedCount} file${res.deletedCount === 1 ? '' : 's'}).`,
+              'success',
+            );
+          }
+          if (folder === target && !res.hasMore && res.failedCount === 0) {
+            const parts = target.replace(/\/+$/, '').split('/').filter(Boolean);
+            parts.pop();
+            navigateFolder(parts.length > 0 ? `${parts.join('/')}/` : '');
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Failed to delete folder.', 'error');
+        }
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['photos'] }),
+          queryClient.invalidateQueries({ queryKey: ['photo-folders'] }),
+          queryClient.invalidateQueries({ queryKey: ['storage-usage'] }),
+          queryClient.invalidateQueries({ queryKey: ['gallery-status'] }),
+        ]);
+        return;
+      }
+
       const ids =
         deleteTarget.mode === 'single' ? [deleteTarget.photo.photoId] : deleteTarget.ids;
 
@@ -158,7 +200,7 @@ export function PhotosPage() {
             Manage stored originals. Browse thumbnails and albums in Immich.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {selectedIds.size > 0 && (
             <Button
               size="sm"
@@ -169,6 +211,17 @@ export function PhotosPage() {
             >
               <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
               Delete ({selectedIds.size})
+            </Button>
+          )}
+          {folder && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setDeleteTarget({ mode: 'folder', folderPath: folder })}
+              className="text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              Delete folder
             </Button>
           )}
           <Button
@@ -284,15 +337,27 @@ export function PhotosPage() {
       {folders.length > 0 && !activeQuery && (
         <div className="flex flex-wrap gap-2">
           {folders.map((f) => (
-            <button
+            <div
               key={f}
-              type="button"
-              onClick={() => navigateFolder(f)}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:border-sky-300 hover:bg-sky-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-sky-700 dark:hover:bg-sky-950/40"
+              className="inline-flex items-center overflow-hidden rounded-lg border border-slate-200 bg-white transition-colors hover:border-sky-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-sky-700"
             >
-              <Folder className="h-4 w-4 text-sky-500" aria-hidden="true" />
-              {folderLabel(f)}
-            </button>
+              <button
+                type="button"
+                onClick={() => navigateFolder(f)}
+                className="inline-flex items-center gap-2 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-sky-50 dark:text-slate-200 dark:hover:bg-sky-950/40"
+              >
+                <Folder className="h-4 w-4 text-sky-500" aria-hidden="true" />
+                {folderLabel(f)}
+              </button>
+              <button
+                type="button"
+                aria-label={`Delete folder ${folderLabel(f)}`}
+                onClick={() => setDeleteTarget({ mode: 'folder', folderPath: f })}
+                className="border-l border-slate-200 px-2 py-2 text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 dark:border-slate-800 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
           ))}
         </div>
       )}
@@ -423,16 +488,20 @@ export function PhotosPage() {
         destructive
         busy={bulkDeleting}
         title={
-          deleteTarget?.mode === 'bulk'
-            ? `Delete ${deleteTarget.ids.length} photos?`
-            : 'Delete photo?'
+          deleteTarget?.mode === 'folder'
+            ? `Delete folder "${folderLabel(deleteTarget.folderPath)}"?`
+            : deleteTarget?.mode === 'bulk'
+              ? `Delete ${deleteTarget.ids.length} photos?`
+              : 'Delete photo?'
         }
         description={
-          deleteTarget?.mode === 'bulk'
-            ? `This permanently deletes ${deleteTarget.ids.length} original files from Cloudflare R2 and schedules an Immich gallery refresh.`
-            : deleteTarget
-              ? `This permanently deletes "${deleteTarget.photo.filename}" from Cloudflare R2 and schedules an Immich gallery refresh.`
-              : ''
+          deleteTarget?.mode === 'folder'
+            ? `This permanently deletes all photos and subfolders inside "${deleteTarget.folderPath}" from Cloudflare R2 and schedules an Immich gallery refresh.`
+            : deleteTarget?.mode === 'bulk'
+              ? `This permanently deletes ${deleteTarget.ids.length} original files from Cloudflare R2 and schedules an Immich gallery refresh.`
+              : deleteTarget
+                ? `This permanently deletes "${deleteTarget.photo.filename}" from Cloudflare R2 and schedules an Immich gallery refresh.`
+                : ''
         }
         confirmLabel="Delete permanently"
         onCancel={() => {

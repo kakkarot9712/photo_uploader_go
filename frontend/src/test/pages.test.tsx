@@ -456,4 +456,78 @@ describe('photos & upload pages', () => {
     createObjectURLSpy.mockRestore();
     revokeObjectURLSpy.mockRestore();
   });
+
+  it('asks for confirmation before deleting a folder', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/photos');
+
+    const deleteFolderCalled = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/auth/session')) {
+          return new Response(
+            JSON.stringify({
+              authenticated: true,
+              username: 'admin',
+              csrfToken: 'csrf-123',
+              expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/meta')) {
+          return new Response(
+            JSON.stringify({
+              version: '1.0.0',
+              maxUploadSizeBytes: 100 * 1024 * 1024,
+              maxBatchSize: 100,
+              maxStorageBytes: 30 * 1024 * 1024 * 1024,
+              allowedMimeTypes: ['image/jpeg'],
+              presignedUrlTtlSeconds: 600,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/v1/photos?')) {
+          return new Response(
+            JSON.stringify({
+              photos: [],
+              folders: ['Trips/'],
+              hasMore: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/v1/folders?folder=Trips%2F') && init?.method === 'DELETE') {
+          deleteFolderCalled();
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              folder: 'Trips/',
+              deletedCount: 3,
+              failedCount: 0,
+              hasMore: false,
+              gallerySyncScheduled: true,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }),
+    );
+
+    render(<App />);
+    expect(await screen.findByRole('button', { name: 'Trips' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /delete folder trips/i }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(deleteFolderCalled).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: /delete permanently/i }));
+    await waitFor(() => {
+      expect(deleteFolderCalled).toHaveBeenCalledTimes(1);
+    });
+  });
 });

@@ -53,15 +53,17 @@ func NewHandler(deps Dependencies) http.Handler {
 	mux.Handle("POST /api/v1/uploads/batches/{batchId}/refresh", requireAuth(http.HandlerFunc(deps.Uploads.RefreshBatch)))
 	mux.Handle("DELETE /api/v1/uploads/batches/{batchId}", requireAuth(http.HandlerFunc(deps.Uploads.DeleteBatch)))
 
-	// Photo management
+	// Photo & folder management
 	mux.Handle("GET /api/v1/photos", requireAuth(http.HandlerFunc(deps.Photos.List)))
 	mux.Handle("GET /api/v1/photos/{photoId}", requireAuth(http.HandlerFunc(deps.Photos.Get)))
 	mux.Handle("GET /api/v1/photos/{photoId}/download", requireAuth(http.HandlerFunc(deps.Photos.Download)))
 	mux.Handle("DELETE /api/v1/photos/{photoId}", requireAuth(http.HandlerFunc(deps.Photos.Delete)))
+	mux.Handle("DELETE /api/v1/folders", requireAuth(http.HandlerFunc(deps.Photos.DeleteFolder)))
 
 	// Storage management
 	mux.Handle("GET /api/v1/storage/usage", requireAuth(http.HandlerFunc(deps.Storage.Usage)))
 	mux.Handle("GET /api/v1/storage/staging", requireAuth(http.HandlerFunc(deps.Storage.Staging)))
+	mux.Handle("POST /api/v1/storage/memory/flush", requireAuth(http.HandlerFunc(deps.Storage.FlushMemory)))
 
 	// Gallery synchronization
 	mux.Handle("POST /api/v1/gallery/scan", requireAuth(http.HandlerFunc(deps.Gallery.Scan)))

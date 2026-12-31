@@ -334,3 +334,117 @@ func (h *PhotoHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		"gallerySyncError":     syncErr,
 	})
 }
+
+// DeleteFolder handles DELETE /api/v1/folders?folder=<relPrefix>.
+// It strictly validates the relative prefix (rejecting root/empty/traversal paths),
+// deletes all objects strictly contained under that prefix in R2, invalidates usage
+// cache, and schedules a single debounced Immich gallery refresh.
+func (h *PhotoHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
+	rawFolder := strings.TrimSpace(r.URL.Query().Get("folder"))
+	if rawFolder == "" {
+		writeError(w, http.StatusBadRequest, "invalid_folder", "folder path is required")
+		return
+	}
+	normFolder, err := storage.NormalizeRelativePrefix(rawFolder)
+	if err != nil || normFolder == "" {
+		writeError(w, http.StatusBadRequest, "invalid_folder", "invalid or root folder path")
+		return
+	}
+
+	prefix := h.objectStore.Prefix()
+	fullPrefix := prefix + normFolder
+	prefixLister, hasPrefixLister := h.objectStore.(storage.PrefixLister)
+
+	const maxDeletePerRequest = 5000
+	var (
+		keysToDelete []string
+		cursor       string
+		hasMore      bool
+	)
+	for len(keysToDelete) < maxDeletePerRequest {
+		var (
+			page *storage.ListPage
+			err  error
+		)
+		if hasPrefixLister {
+			page, err = prefixLister.ListPrefix(r.Context(), normFolder, cursor, 1000, false)
+		} else {
+			page, err = h.objectStore.ListObjects(r.Context(), cursor, 1000)
+		}
+		if err != nil {
+			h.logger.Error("list folder objects for delete failed", slog.String("folder", normFolder), slog.String("error", err.Error()))
+			writeError(w, http.StatusInternalServerError, "internal_error", "failed to list folder contents")
+			return
+		}
+		for _, obj := range page.Objects {
+			if err := storage.ValidateKey(prefix, obj.Key); err != nil {
+				continue
+			}
+			if !strings.HasPrefix(obj.Key, fullPrefix) {
+				continue
+			}
+			keysToDelete = append(keysToDelete, obj.Key)
+			if len(keysToDelete) >= maxDeletePerRequest {
+				hasMore = true
+				break
+			}
+		}
+		if hasMore || !page.IsTruncated || page.NextContinuationToken == "" {
+			break
+		}
+		cursor = page.NextContinuationToken
+	}
+
+	var deletedKeys []string
+	var failedCount int
+	for _, key := range keysToDelete {
+		if err := storage.ValidateKey(prefix, key); err != nil {
+			failedCount++
+			continue
+		}
+		if !strings.HasPrefix(key, fullPrefix) {
+			failedCount++
+			continue
+		}
+		if err := h.objectStore.DeleteObject(r.Context(), key); err != nil {
+			failedCount++
+			h.logger.Warn("failed to delete object inside folder",
+				slog.String("folder", normFolder),
+				slog.String("error", err.Error()),
+			)
+			continue
+		}
+		deletedKeys = append(deletedKeys, key)
+	}
+
+	syncScheduled := false
+	syncErr := ""
+	if len(deletedKeys) > 0 {
+		h.uploadSvc.InvalidateUsageCache()
+		if h.gallery != nil {
+			if err := h.gallery.RequestSync(r.Context(), "delete", deletedKeys); err != nil {
+				syncErr = "failed to schedule gallery refresh"
+				h.logger.Error("failed to schedule gallery sync after folder deletion", slog.String("error", err.Error()))
+			} else {
+				syncScheduled = true
+			}
+		}
+	}
+
+	h.logger.Info("deleted folder from storage",
+		slog.String("folder", normFolder),
+		slog.Int("deleted_count", len(deletedKeys)),
+		slog.Int("failed_count", failedCount),
+		slog.Bool("has_more", hasMore),
+	)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                   failedCount == 0,
+		"folder":               normFolder,
+		"deletedCount":         len(deletedKeys),
+		"failedCount":          failedCount,
+		"hasMore":              hasMore,
+		"gallerySyncScheduled": syncScheduled,
+		"gallerySyncError":     syncErr,
+	})
+}

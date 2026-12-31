@@ -168,6 +168,8 @@ func runServer() error {
 		UsageCacheTTL:      cfg.StorageUsageCacheTTL,
 	})
 
+	uploadSvc.SetRcloneCacheFlusher(rcloneClient)
+
 	var localPipeline *upload.LocalPipeline
 	if cfg.LocalStagingEnabled {
 		stagingMgr, err := staging.NewManager(staging.Config{
@@ -212,6 +214,23 @@ func runServer() error {
 			slog.Int64("min_free_mb", cfg.LocalStagingMinFreeMB),
 		)
 	}
+
+	// Sample host/process memory once per minute so leak history is populated even when no client is open.
+	memSamplerDone := make(chan struct{})
+	go func() {
+		defer close(memSamplerDone)
+		uploadSvc.SampleMemoryStats()
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				uploadSvc.SampleMemoryStats()
+			}
+		}
+	}()
 
 	// Lightweight background reconciliation for expired pending uploads & sessions.
 	reconcileDone := make(chan struct{})
@@ -302,6 +321,10 @@ func runServer() error {
 	syncWorker.Stop(shutdownCtx)
 	select {
 	case <-reconcileDone:
+	case <-shutdownCtx.Done():
+	}
+	select {
+	case <-memSamplerDone:
 	case <-shutdownCtx.Done():
 	}
 

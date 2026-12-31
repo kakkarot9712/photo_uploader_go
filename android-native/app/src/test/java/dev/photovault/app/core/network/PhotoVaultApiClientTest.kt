@@ -303,4 +303,87 @@ class PhotoVaultApiClientTest {
         assertEquals("staging_capacity_exceeded", code)
         assertEquals("local staging storage capacity exhausted; retry later", message)
     }
+
+    @Test
+    fun getStagingStatus_parsesMemoryAndProcessHistory() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "enabled": true,
+                      "staging": {
+                        "usedBytes": 16777216,
+                        "maxBytes": 2147483648,
+                        "pendingFiles": 1,
+                        "processingFiles": 2,
+                        "cleanupPendingFiles": 0,
+                        "healthy": true
+                      },
+                      "memory": {
+                        "supported": true,
+                        "windowSeconds": 900,
+                        "leakWarning": "mergerfs RSS grew significantly",
+                        "system": { "totalBytes": 4294967296, "usedBytes": 1073741824, "availableBytes": 3221225472, "cachedBytes": 536870912 },
+                        "mergerfs": { "found": true, "pid": 412, "rssBytes": 94371840, "threads": 12, "deltaBytes": 52428800 },
+                        "rclone": { "found": true, "pid": 318, "rssBytes": 67108864, "threads": 9, "deltaBytes": 0 },
+                        "photoVault": { "pid": 510, "rssBytes": 29360128, "goHeapAllocBytes": 9437184, "goroutines": 18 },
+                        "history": [
+                          { "ts": 1000, "mergerfsRssBytes": 41943040, "rcloneRssBytes": 67108864, "photoVaultRssBytes": 29360128, "systemUsedBytes": 1073741824 },
+                          { "ts": 1900, "mergerfsRssBytes": 94371840, "rcloneRssBytes": 67108864, "photoVaultRssBytes": 29360128, "systemUsedBytes": 1073741824 }
+                        ]
+                      }
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        val res = client.getStagingStatus()
+        assertTrue(res.enabled)
+        assertTrue(res.memory!!.supported)
+        assertEquals(412, res.memory!!.mergerfs.pid)
+        assertEquals(94371840L, res.memory!!.mergerfs.rssBytes)
+        assertEquals(2, res.memory!!.history.size)
+        assertEquals("mergerfs RSS grew significantly", res.memory!!.leakWarning)
+    }
+
+    @Test
+    fun flushMemory_sendsCsrfAndParsesResponse() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"ok":true,"freedGoHeapBytes":4194304,"rcloneCacheCleared":true}"""),
+        )
+        val res = client.flushMemory(clearRcloneCache = true)
+        assertTrue(res.ok)
+        assertEquals(4194304L, res.freedGoHeapBytes)
+        assertTrue(res.rcloneCacheCleared)
+
+        val recorded = server.takeRequest()
+        assertEquals("POST", recorded.method)
+        assertEquals("/api/v1/storage/memory/flush", recorded.path)
+        assertEquals("Bearer sess-secret-123", recorded.getHeader("Authorization"))
+        assertEquals("csrf-secret-456", recorded.getHeader("X-CSRF-Token"))
+        assertTrue(recorded.body.readUtf8().contains("\"clearRcloneCache\":true"))
+    }
+
+    @Test
+    fun deleteFolder_encodesPrefixSendsCsrfAndParsesResponse() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"ok":true,"folder":"trips/goa/","deletedCount":5,"failedCount":0,"hasMore":false,"gallerySyncScheduled":true}"""),
+        )
+        val res = client.deleteFolder("trips/goa/")
+        assertTrue(res.ok)
+        assertEquals("trips/goa/", res.folder)
+        assertEquals(5, res.deletedCount)
+        assertTrue(res.gallerySyncScheduled)
+
+        val recorded = server.takeRequest()
+        assertEquals("DELETE", recorded.method)
+        assertEquals("/api/v1/folders?folder=trips%2Fgoa%2F", recorded.path)
+        assertEquals("Bearer sess-secret-123", recorded.getHeader("Authorization"))
+        assertEquals("csrf-secret-456", recorded.getHeader("X-CSRF-Token"))
+    }
 }

@@ -11,6 +11,8 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"photo-vault/internal/staging"
 	"photo-vault/internal/storage"
 	"photo-vault/internal/store"
+	"photo-vault/internal/sysstats"
 )
 
 const (
@@ -63,10 +66,26 @@ type ConflictError struct {
 
 func (e *ConflictError) Error() string { return e.Message }
 
+// RcloneCacheFlusher is optionally implemented by gallery.RcloneClient to drop
+// rclone's in-memory VFS directory metadata cache on explicit operator request.
+type RcloneCacheFlusher interface {
+	Forget(ctx context.Context, objectKeys []string) error
+}
+
+// MemoryFlushResponse is returned by POST /api/v1/storage/memory/flush.
+type MemoryFlushResponse struct {
+	OK                 bool               `json:"ok"`
+	FreedGoHeapBytes   int64              `json:"freedGoHeapBytes"`
+	RcloneCacheCleared bool               `json:"rcloneCacheCleared"`
+	RcloneError        string             `json:"rcloneError,omitempty"`
+	Memory             *sysstats.Snapshot `json:"memory,omitempty"`
+}
+
 // StagingStatusResponse wraps local staging metrics for GET /api/v1/storage/staging.
 type StagingStatusResponse struct {
 	Enabled bool                `json:"enabled"`
 	Staging StagingStatsPayload `json:"staging"`
+	Memory  *sysstats.Snapshot  `json:"memory,omitempty"`
 }
 
 // StagingStatsPayload mirrors the JSON contract for local staging capacity & lifecycle counts.
@@ -194,15 +213,17 @@ type RefreshBatchResponse struct {
 
 // Service coordinates upload batches, verification, and storage usage caching.
 type Service struct {
-	store       *store.Store
-	objectStore storage.Store
-	gallery     GalleryScheduler
-	stagingMgr  *staging.Manager
-	pipeline    *LocalPipeline
-	logger      *slog.Logger
-	cfg         Config
-	allowedMIME map[string]struct{}
-	now         func() time.Time
+	store         *store.Store
+	objectStore   storage.Store
+	gallery       GalleryScheduler
+	stagingMgr    *staging.Manager
+	pipeline      *LocalPipeline
+	memStats      *sysstats.Collector
+	rcloneFlusher RcloneCacheFlusher
+	logger        *slog.Logger
+	cfg           Config
+	allowedMIME   map[string]struct{}
+	now           func() time.Time
 
 	quotaMu sync.Mutex
 
@@ -230,6 +251,7 @@ func NewService(
 		store:       st,
 		objectStore: objStore,
 		gallery:     gal,
+		memStats:    sysstats.NewCollector(),
 		logger:      logger,
 		cfg:         cfg,
 		allowedMIME: allowed,
@@ -246,6 +268,64 @@ func (s *Service) SetClock(fn func() time.Time) {
 func (s *Service) SetLocalStaging(mgr *staging.Manager, pipeline *LocalPipeline) {
 	s.stagingMgr = mgr
 	s.pipeline = pipeline
+}
+
+// SetMemoryCollector overrides the default host/process memory stats collector.
+func (s *Service) SetMemoryCollector(collector *sysstats.Collector) {
+	s.memStats = collector
+}
+
+// SetRcloneCacheFlusher attaches an optional rclone RC client for flushing VFS metadata cache.
+func (s *Service) SetRcloneCacheFlusher(flusher RcloneCacheFlusher) {
+	s.rcloneFlusher = flusher
+}
+
+// FlushMemory triggers Go garbage collection + FreeOSMemory to release unused heap pages
+// back to the OS, and optionally clears rclone's in-memory VFS metadata cache.
+// It never deletes local staged photo files or modifies kernel page caches.
+func (s *Service) FlushMemory(ctx context.Context, clearRcloneCache bool) MemoryFlushResponse {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	runtime.GC()
+	debug.FreeOSMemory()
+	runtime.ReadMemStats(&after)
+
+	var freed int64
+	if before.HeapInuse > after.HeapInuse {
+		freed = int64(before.HeapInuse - after.HeapInuse)
+	}
+
+	resp := MemoryFlushResponse{
+		OK:               true,
+		FreedGoHeapBytes: freed,
+	}
+	if clearRcloneCache {
+		if s.rcloneFlusher == nil {
+			resp.RcloneError = "rclone cache flush unavailable"
+		} else if err := s.rcloneFlusher.Forget(ctx, nil); err != nil {
+			resp.RcloneError = "failed to clear rclone VFS cache: " + err.Error()
+			s.logger.Warn("rclone vfs/forget during memory flush failed", slog.String("error", err.Error()))
+		} else {
+			resp.RcloneCacheCleared = true
+		}
+	}
+
+	if s.memStats != nil {
+		snap := s.memStats.ForceRecordAndSnapshot()
+		resp.Memory = &snap
+	}
+	s.logger.Info("flushed local process memory",
+		slog.Int64("freed_go_heap_bytes", freed),
+		slog.Bool("rclone_cache_cleared", resp.RcloneCacheCleared),
+	)
+	return resp
+}
+
+// SampleMemoryStats captures a memory stats point into the ring buffer.
+func (s *Service) SampleMemoryStats() {
+	if s.memStats != nil {
+		_ = s.memStats.RecordAndSnapshot()
+	}
 }
 
 // LocalStagingEnabled reports whether backend local-first staging is configured and active.
@@ -565,13 +645,19 @@ func (s *Service) StageItemContent(
 	return &views[0], nil
 }
 
-// GetStagingStats returns combined filesystem usage and SQLite lifecycle counts
-// for GET /api/v1/storage/staging.
+// GetStagingStats returns combined filesystem usage, SQLite lifecycle counts,
+// and host/process memory telemetry for GET /api/v1/storage/staging.
 func (s *Service) GetStagingStats(ctx context.Context) (*StagingStatusResponse, error) {
+	var memSnap *sysstats.Snapshot
+	if s.memStats != nil {
+		snap := s.memStats.RecordAndSnapshot()
+		memSnap = &snap
+	}
 	if s.stagingMgr == nil {
 		return &StagingStatusResponse{
 			Enabled: false,
 			Staging: StagingStatsPayload{Healthy: false, UnhealthyReason: "local staging disabled"},
+			Memory:  memSnap,
 		}, nil
 	}
 	disk := s.stagingMgr.Stats(ctx)
@@ -595,6 +681,7 @@ func (s *Service) GetStagingStats(ctx context.Context) (*StagingStatusResponse, 
 			Healthy:             disk.Healthy,
 			UnhealthyReason:     disk.UnhealthyReason,
 		},
+		Memory: memSnap,
 	}, nil
 }
 

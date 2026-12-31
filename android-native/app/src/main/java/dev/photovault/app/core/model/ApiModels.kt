@@ -171,6 +171,17 @@ data class DeletePhotoResponse(
 )
 
 @Serializable
+data class DeleteFolderResponse(
+    val ok: Boolean = false,
+    val folder: String = "",
+    val deletedCount: Int = 0,
+    val failedCount: Int = 0,
+    val hasMore: Boolean = false,
+    val gallerySyncScheduled: Boolean = false,
+    val gallerySyncError: String? = null,
+)
+
+@Serializable
 data class UsageReport(
     val totalBytes: Long = 0L,
     val objectCount: Long = 0L,
@@ -179,6 +190,99 @@ data class UsageReport(
     val reservedBytes: Long = 0L,
     val pendingUploadCount: Long = 0L,
     val cachedAt: String = "",
+)
+
+@Serializable
+data class StagingStatsPayload(
+    val usedBytes: Long = 0L,
+    val maxBytes: Long = 0L,
+    val freeBytes: Long = 0L,
+    val minFreeBytes: Long = 0L,
+    val pendingFiles: Long = 0L,
+    val processingFiles: Long = 0L,
+    val cleanupPendingFiles: Long = 0L,
+    val retainedFiles: Long = 0L,
+    val failedFiles: Long = 0L,
+    val tempFiles: Long = 0L,
+    val healthy: Boolean = false,
+    val unhealthyReason: String? = null,
+)
+
+@Serializable
+data class SystemMemoryStats(
+    val totalBytes: Long = 0L,
+    val usedBytes: Long = 0L,
+    val availableBytes: Long = 0L,
+    val cachedBytes: Long = 0L,
+    val swapTotalBytes: Long = 0L,
+    val swapUsedBytes: Long = 0L,
+)
+
+@Serializable
+data class ProcessMemoryStats(
+    val found: Boolean = false,
+    val pid: Int? = null,
+    val processCount: Int? = null,
+    val rssBytes: Long = 0L,
+    val swapBytes: Long = 0L,
+    val threads: Int = 0,
+    val deltaBytes: Long = 0L,
+)
+
+@Serializable
+data class SelfMemoryStats(
+    val pid: Int = 0,
+    val rssBytes: Long = 0L,
+    val swapBytes: Long = 0L,
+    val goHeapAllocBytes: Long = 0L,
+    val goHeapInuseBytes: Long = 0L,
+    val goSysBytes: Long = 0L,
+    val goroutines: Int = 0,
+    val deltaBytes: Long = 0L,
+)
+
+@Serializable
+data class MemorySample(
+    val ts: Long = 0L,
+    val mergerfsRssBytes: Long = 0L,
+    val rcloneRssBytes: Long = 0L,
+    val photoVaultRssBytes: Long = 0L,
+    val systemUsedBytes: Long = 0L,
+)
+
+@Serializable
+data class MemorySnapshot(
+    val supported: Boolean = false,
+    val sampledAt: String = "",
+    val system: SystemMemoryStats = SystemMemoryStats(),
+    val photoVault: SelfMemoryStats = SelfMemoryStats(),
+    val mergerfs: ProcessMemoryStats = ProcessMemoryStats(),
+    val rclone: ProcessMemoryStats = ProcessMemoryStats(),
+    val history: List<MemorySample> = emptyList(),
+    val windowSeconds: Long = 0L,
+    val leakWarning: String? = null,
+    val unavailableMsg: String? = null,
+)
+
+@Serializable
+data class StagingStatusResponse(
+    val enabled: Boolean = false,
+    val staging: StagingStatsPayload = StagingStatsPayload(),
+    val memory: MemorySnapshot? = null,
+)
+
+@Serializable
+data class FlushMemoryRequest(
+    val clearRcloneCache: Boolean = false,
+)
+
+@Serializable
+data class MemoryFlushResponse(
+    val ok: Boolean = false,
+    val freedGoHeapBytes: Long = 0L,
+    val rcloneCacheCleared: Boolean = false,
+    val rcloneError: String? = null,
+    val memory: MemorySnapshot? = null,
 )
 
 @Serializable

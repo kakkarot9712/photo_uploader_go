@@ -5,6 +5,7 @@ import type {
   CompleteBatchResponse,
   CreateBatchResponse,
   CreateFileRequest,
+  DeleteFolderResponse,
   DeletePhotoResponse,
   DownloadPhotoResponse,
   GalleryScanResponse,
@@ -13,6 +14,7 @@ import type {
   ListPhotosResponse,
   LoginRequest,
   LogoutResponse,
+  MemoryFlushResponse,
   PhotoView,
   RefreshBatchResponse,
   SessionResponse,
@@ -100,12 +102,21 @@ export const api = {
     apiRequest<DeletePhotoResponse>(`/api/v1/photos/${encodeURIComponent(photoId)}`, {
       method: 'DELETE',
     }),
+  deleteFolder: (folder: string) =>
+    apiRequest<DeleteFolderResponse>(`/api/v1/folders?folder=${encodeURIComponent(folder)}`, {
+      method: 'DELETE',
+    }),
 
   // Storage & gallery
   getStorageUsage: (refresh = false) =>
     apiRequest<UsageReport>(`/api/v1/storage/usage${refresh ? '?refresh=true' : ''}`),
   getStagingStatus: () =>
     apiRequest<StagingStatusResponse>('/api/v1/storage/staging'),
+  flushMemory: (clearRcloneCache = false) =>
+    apiRequest<MemoryFlushResponse>('/api/v1/storage/memory/flush', {
+      method: 'POST',
+      body: { clearRcloneCache },
+    }),
   getGalleryStatus: () => apiRequest<GalleryStatusSnapshot>('/api/v1/gallery/status'),
   triggerGalleryScan: () =>
     apiRequest<GalleryScanResponse>('/api/v1/gallery/scan', {

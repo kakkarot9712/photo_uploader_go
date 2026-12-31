@@ -6,7 +6,10 @@ import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -23,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Sync
@@ -53,6 +57,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -79,6 +88,7 @@ fun DashboardScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val usage by container.storageRepository.usage.collectAsState()
+    val stagingStatus by container.storageRepository.staging.collectAsState()
     val galleryStatus by container.gallerySyncRepository.status.collectAsState()
     val meta by container.metaRepository.meta.collectAsState()
     val settings by container.preferences.settings.collectAsState()
@@ -86,6 +96,7 @@ fun DashboardScreen(
 
     var loading by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
+    var flushingMemory by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     fun refreshAll(forceUsage: Boolean = false) {
@@ -96,6 +107,7 @@ fun DashboardScreen(
             val metaRes = container.metaRepository.refresh()
             val usageRes = container.storageRepository.refresh(forceRefresh = forceUsage)
             val galRes = container.gallerySyncRepository.refresh()
+            container.storageRepository.refreshStaging()
             val firstErr = metaRes.exceptionOrNull() ?: usageRes.exceptionOrNull() ?: galRes.exceptionOrNull()
             if (firstErr != null) {
                 errorMessage = firstErr.message ?: "Failed to load dashboard data."
@@ -357,6 +369,255 @@ fun DashboardScreen(
                 }
             }
 
+            // Memory & Mount Activity Card (mergerfs / rclone / photo-vault leak monitor)
+            val memSnap = stagingStatus?.memory
+            if (memSnap != null) {
+                item {
+                    val sysRatio = if (memSnap.system.totalBytes > 0L) {
+                        (memSnap.system.usedBytes.toFloat() / memSnap.system.totalBytes.toFloat()).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    val ramColor = when {
+                        sysRatio > 0.85f -> MaterialTheme.colorScheme.error
+                        sysRatio > 0.70f -> PhotoVaultTheme.extendedColors.warning
+                        else -> MaterialTheme.colorScheme.primary
+                    }
+                    val windowLabel = formatWindowLabel(memSnap.windowSeconds)
+                    val hist = memSnap.history
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Outlined.Memory, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        "Memory & Mount Activity",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                                StatusBadge(
+                                    label = if (!memSnap.leakWarning.isNullOrBlank()) "Check leak" else "Stable",
+                                    tone = if (!memSnap.leakWarning.isNullOrBlank()) BadgeTone.WARNING else BadgeTone.SUCCESS,
+                                )
+                            }
+
+                            if (!memSnap.supported) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = memSnap.unavailableMsg ?: "Memory telemetry unavailable on this host.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                if (!memSnap.leakWarning.isNullOrBlank()) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        text = memSnap.leakWarning,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PhotoVaultTheme.extendedColors.warning,
+                                    )
+                                }
+
+                                Spacer(Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        "Host RAM (${(sysRatio * 100).toInt()}%)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        "${UploadPolicy.formatBytes(memSnap.system.usedBytes)} / ${UploadPolicy.formatBytes(memSnap.system.totalBytes)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                LinearProgressIndicator(
+                                    progress = { sysRatio },
+                                    color = ramColor,
+                                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(8.dp)
+                                        .clip(RoundedCornerShape(999.dp)),
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = "Cache: ${UploadPolicy.formatBytes(memSnap.system.cachedBytes)} • Free: ${UploadPolicy.formatBytes(memSnap.system.availableBytes)} • Window: $windowLabel (${hist.size} pts)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+
+                                Spacer(Modifier.height(12.dp))
+                                ProcessMemoryRow(
+                                    name = "mergerfs",
+                                    rssText = if (memSnap.mergerfs.found) UploadPolicy.formatBytes(memSnap.mergerfs.rssBytes) else "—",
+                                    deltaText = if (memSnap.mergerfs.found) formatSignedBytes(memSnap.mergerfs.deltaBytes) else "not found",
+                                    metaText = if (memSnap.mergerfs.found) {
+                                        "PID ${memSnap.mergerfs.pid ?: "?"} • ${memSnap.mergerfs.threads} threads" +
+                                            if (memSnap.mergerfs.swapBytes > 0L) " • swap ${UploadPolicy.formatBytes(memSnap.mergerfs.swapBytes)}" else ""
+                                    } else {
+                                        "Daemon not visible in /proc"
+                                    },
+                                    values = hist.map { it.mergerfsRssBytes },
+                                    lineColor = MaterialTheme.colorScheme.primary,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                ProcessMemoryRow(
+                                    name = "rclone",
+                                    rssText = if (memSnap.rclone.found) UploadPolicy.formatBytes(memSnap.rclone.rssBytes) else "—",
+                                    deltaText = if (memSnap.rclone.found) formatSignedBytes(memSnap.rclone.deltaBytes) else "not found",
+                                    metaText = if (memSnap.rclone.found) {
+                                        "PID ${memSnap.rclone.pid ?: "?"} • ${memSnap.rclone.threads} threads" +
+                                            if (memSnap.rclone.swapBytes > 0L) " • swap ${UploadPolicy.formatBytes(memSnap.rclone.swapBytes)}" else ""
+                                    } else {
+                                        "Daemon not visible in /proc"
+                                    },
+                                    values = hist.map { it.rcloneRssBytes },
+                                    lineColor = PhotoVaultTheme.extendedColors.success,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                ProcessMemoryRow(
+                                    name = "photo-vault",
+                                    rssText = UploadPolicy.formatBytes(memSnap.photoVault.rssBytes),
+                                    deltaText = formatSignedBytes(memSnap.photoVault.deltaBytes),
+                                    metaText = "Heap ${UploadPolicy.formatBytes(memSnap.photoVault.goHeapAllocBytes)} • ${memSnap.photoVault.goroutines} goroutines",
+                                    values = hist.map { it.photoVaultRssBytes },
+                                    lineColor = MaterialTheme.colorScheme.tertiary,
+                                )
+
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    text = "Releases unused Go heap back to the OS. Linux page cache is reclaimed automatically.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            flushingMemory = true
+                                            scope.launch {
+                                                container.storageRepository.flushMemory(clearRcloneCache = false)
+                                                    .onSuccess { res ->
+                                                        snackbarHostState.showSnackbar(
+                                                            "Go memory flushed (${UploadPolicy.formatBytes(res.freedGoHeapBytes)} freed).",
+                                                        )
+                                                    }
+                                                    .onFailure { e ->
+                                                        snackbarHostState.showSnackbar(e.message ?: "Memory flush failed.")
+                                                    }
+                                                flushingMemory = false
+                                            }
+                                        },
+                                        enabled = !flushingMemory,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        if (flushingMemory) {
+                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                            Spacer(Modifier.width(6.dp))
+                                        }
+                                        Text("Flush memory")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            flushingMemory = true
+                                            scope.launch {
+                                                container.storageRepository.flushMemory(clearRcloneCache = true)
+                                                    .onSuccess { res ->
+                                                        val freed = UploadPolicy.formatBytes(res.freedGoHeapBytes)
+                                                        val msg = when {
+                                                            !res.rcloneError.isNullOrBlank() -> "Go flushed ($freed), ${res.rcloneError}"
+                                                            res.rcloneCacheCleared -> "Flushed ($freed + rclone cache cleared)."
+                                                            else -> "Go memory flushed ($freed freed)."
+                                                        }
+                                                        snackbarHostState.showSnackbar(msg)
+                                                    }
+                                                    .onFailure { e ->
+                                                        snackbarHostState.showSnackbar(e.message ?: "Memory flush failed.")
+                                                    }
+                                                flushingMemory = false
+                                            }
+                                        },
+                                        enabled = !flushingMemory,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text("Flush + rclone")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Local-First Staging Card (when enabled)
+            if (stagingStatus?.enabled == true) {
+                val st = stagingStatus!!.staging
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Column(modifier = Modifier.padding(18.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    "Local-First Staging",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                StatusBadge(
+                                    label = if (st.healthy) "Healthy" else "Attention",
+                                    tone = if (st.healthy) BadgeTone.SUCCESS else BadgeTone.WARNING,
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = "Disk used: ${UploadPolicy.formatBytes(st.usedBytes)} / ${UploadPolicy.formatBytes(st.maxBytes)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Pending: ${st.pendingFiles} • Processing: ${st.processingFiles} • Cleanup pending: ${st.cleanupPendingFiles}" +
+                                    if (st.retainedFiles > 0L) " • Retained: ${st.retainedFiles}" else "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (!st.unhealthyReason.isNullOrBlank()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = st.unhealthyReason,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PhotoVaultTheme.extendedColors.warning,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Quick Actions
             item {
                 Card(
@@ -419,6 +680,95 @@ fun DashboardScreen(
             }
         }
     }
+}
+
+@Composable
+private fun ProcessMemoryRow(
+    name: String,
+    rssText: String,
+    deltaText: String,
+    metaText: String,
+    values: List<Long>,
+    lineColor: Color,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(name, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(rssText, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Text(deltaText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(metaText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(6.dp))
+        SparklineCanvas(values = values, color = lineColor)
+    }
+}
+
+@Composable
+private fun SparklineCanvas(values: List<Long>, color: Color) {
+    if (values.size < 2) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        )
+        return
+    }
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(24.dp),
+    ) {
+        val min = values.minOrNull() ?: 0L
+        val max = values.maxOrNull() ?: 0L
+        val span = (max - min).coerceAtLeast(1L).toFloat()
+        val path = Path()
+        val padY = 2.dp.toPx()
+        val usableH = (size.height - padY * 2f).coerceAtLeast(1f)
+        values.forEachIndexed { idx, v ->
+            val x = (idx.toFloat() / (values.size - 1).toFloat()) * size.width
+            val y = size.height - padY - ((v - min).toFloat() / span) * usableH
+            if (idx == 0) {
+                path.moveTo(x, y)
+            } else {
+                path.lineTo(x, y)
+            }
+        }
+        drawPath(
+            path = path,
+            color = color,
+            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
+        )
+        val lastY = size.height - padY - ((values.last() - min).toFloat() / span) * usableH
+        drawCircle(color = color, radius = 2.5.dp.toPx(), center = Offset(size.width, lastY))
+    }
+}
+
+private fun formatSignedBytes(bytes: Long): String {
+    if (bytes == 0L) return "0 B"
+    val prefix = if (bytes > 0L) "+" else "-"
+    return "$prefix${UploadPolicy.formatBytes(kotlin.math.abs(bytes))}"
+}
+
+private fun formatWindowLabel(seconds: Long): String = when {
+    seconds <= 0L -> "live"
+    seconds < 60L -> "${seconds}s"
+    seconds < 3600L -> "${seconds / 60L}m"
+    else -> String.format(java.util.Locale.US, "%.1fh", seconds / 3600.0)
 }
 
 @Composable

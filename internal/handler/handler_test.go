@@ -457,6 +457,46 @@ func TestEndToEndHTTPFlow(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
+	// DELETE /api/v1/folders rejects empty/root/traversal paths and only deletes within prefix.
+	for _, bad := range []string{"", "/", "../other"} {
+		req, _ = http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/folders?folder="+bad, nil)
+		req.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
+		req.Header.Set("Authorization", authHeader)
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 deleting bad folder %q, got status=%d err=%v", bad, resp.StatusCode, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	objStore.objects["galleries/personal/manual/a.jpg"] = []byte("a")
+	objStore.objects["galleries/personal/manual/sub/b.jpg"] = []byte("b")
+	objStore.objects["galleries/personal/manual2/keep.jpg"] = []byte("keep")
+
+	req, _ = http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/folders?folder=manual%2F", nil)
+	req.Header.Set(middleware.CSRFHeaderName, loginResp.CSRFToken)
+	req.Header.Set("Authorization", authHeader)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete folder failed: status=%d err=%v", resp.StatusCode, err)
+	}
+	var delFolderResp struct {
+		OK           bool   `json:"ok"`
+		Folder       string `json:"folder"`
+		DeletedCount int    `json:"deletedCount"`
+		FailedCount  int    `json:"failedCount"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&delFolderResp); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if !delFolderResp.OK || delFolderResp.Folder != "manual/" || delFolderResp.DeletedCount != 3 || delFolderResp.FailedCount != 0 {
+		t.Fatalf("unexpected delete folder response: %+v", delFolderResp)
+	}
+	if _, stillExists := objStore.objects["galleries/personal/manual2/keep.jpg"]; !stillExists {
+		t.Fatalf("sibling prefix manual2/keep.jpg must not be deleted when deleting manual/")
+	}
+
 	// Logout revokes the Bearer token immediately and does not emit cookies.
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/logout", nil)
 	req.Header.Set("Authorization", authHeader)

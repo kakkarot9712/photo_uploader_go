@@ -1,5 +1,6 @@
 package dev.photovault.app.data
 
+import dev.photovault.app.core.model.DeleteFolderResponse
 import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.core.network.PhotoVaultApiClient
 import dev.photovault.app.core.storage.FolderCacheState
@@ -60,6 +61,15 @@ object FolderCacheLogic {
             folders = nextFolders,
             syncedParents = nextSynced,
             localCreatedFolders = nextLocal,
+        )
+    }
+
+    fun removeFolder(state: FolderCacheState, normalizedFolder: String): FolderCacheState {
+        if (normalizedFolder.isEmpty()) return state
+        return state.copy(
+            folders = state.folders.filterNot { it.startsWith(normalizedFolder) }.toSet(),
+            syncedParents = state.syncedParents.filterNot { it.startsWith(normalizedFolder) }.toSet(),
+            localCreatedFolders = state.localCreatedFolders.filterNot { it.startsWith(normalizedFolder) }.toSet(),
         )
     }
 
@@ -179,6 +189,26 @@ class PhotosRepository(
                 preferences.setFolderCache(updated)
             }
             normalized
+        }
+    }
+
+    suspend fun deleteFolder(rawFolder: String, isLocalOnly: Boolean): Result<DeleteFolderResponse> = syncMutex.withLock {
+        runCatching {
+            preferences.ensureLoaded()
+            val normalized = UploadPolicy.normalizeFolderPrefix(rawFolder).getOrThrow()
+            if (normalized.isEmpty()) {
+                throw IllegalArgumentException("Cannot delete root folder.")
+            }
+            val resp = if (isLocalOnly) {
+                DeleteFolderResponse(ok = true, folder = normalized, deletedCount = 0)
+            } else {
+                apiClient.deleteFolder(normalized)
+            }
+            if (resp.failedCount == 0 && !resp.hasMore) {
+                val updated = FolderCacheLogic.removeFolder(preferences.folderCache.value, normalized)
+                preferences.setFolderCache(updated)
+            }
+            resp
         }
     }
 

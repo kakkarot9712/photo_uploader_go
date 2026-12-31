@@ -30,6 +30,21 @@ func (h *StorageHandler) Usage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
+type flushMemoryRequest struct {
+	ClearRcloneCache bool `json:"clearRcloneCache,omitempty"`
+}
+
+// FlushMemory handles POST /api/v1/storage/memory/flush.
+func (h *StorageHandler) FlushMemory(w http.ResponseWriter, r *http.Request) {
+	var req flushMemoryRequest
+	if err := decodeJSON(r, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid memory flush request body")
+		return
+	}
+	resp := h.uploadSvc.FlushMemory(r.Context(), req.ClearRcloneCache)
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // Staging handles GET /api/v1/storage/staging.
 func (h *StorageHandler) Staging(w http.ResponseWriter, r *http.Request) {
 	report, err := h.uploadSvc.GetStagingStats(r.Context())

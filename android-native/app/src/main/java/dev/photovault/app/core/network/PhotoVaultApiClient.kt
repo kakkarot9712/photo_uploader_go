@@ -7,17 +7,21 @@ import dev.photovault.app.core.model.CompleteBatchResponse
 import dev.photovault.app.core.model.CreateBatchRequest
 import dev.photovault.app.core.model.CreateBatchResponse
 import dev.photovault.app.core.model.CreateFileRequest
+import dev.photovault.app.core.model.DeleteFolderResponse
 import dev.photovault.app.core.model.DeletePhotoResponse
 import dev.photovault.app.core.model.DownloadPhotoResponse
+import dev.photovault.app.core.model.FlushMemoryRequest
 import dev.photovault.app.core.model.GalleryScanResponse
 import dev.photovault.app.core.model.GalleryStatusSnapshot
 import dev.photovault.app.core.model.HealthResponse
 import dev.photovault.app.core.model.ListPhotosResponse
 import dev.photovault.app.core.model.LoginRequest
+import dev.photovault.app.core.model.MemoryFlushResponse
 import dev.photovault.app.core.model.OkResponse
 import dev.photovault.app.core.model.PhotoView
 import dev.photovault.app.core.model.RefreshBatchResponse
 import dev.photovault.app.core.model.SessionResponse
+import dev.photovault.app.core.model.StagingStatusResponse
 import dev.photovault.app.core.model.UploadIdsRequest
 import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.core.model.UsageReport
@@ -258,8 +262,25 @@ class PhotoVaultApiClient(
     suspend fun deletePhoto(photoId: String): DeletePhotoResponse =
         request("DELETE", "/api/v1/photos/${enc(photoId)}", DeletePhotoResponse.serializer())
 
+    suspend fun deleteFolder(folder: String): DeleteFolderResponse =
+        request("DELETE", "/api/v1/folders?folder=${enc(folder)}", DeleteFolderResponse.serializer())
+
     suspend fun getStorageUsage(refresh: Boolean = false): UsageReport =
         request("GET", if (refresh) "/api/v1/storage/usage?refresh=true" else "/api/v1/storage/usage", UsageReport.serializer())
+
+    suspend fun getStagingStatus(): StagingStatusResponse =
+        request("GET", "/api/v1/storage/staging", StagingStatusResponse.serializer())
+
+    suspend fun flushMemory(clearRcloneCache: Boolean = false): MemoryFlushResponse =
+        request(
+            method = "POST",
+            path = "/api/v1/storage/memory/flush",
+            serializer = MemoryFlushResponse.serializer(),
+            bodyJson = json.encodeToString(
+                FlushMemoryRequest.serializer(),
+                FlushMemoryRequest(clearRcloneCache = clearRcloneCache),
+            ),
+        )
 
     suspend fun getGalleryStatus(): GalleryStatusSnapshot =
         request("GET", "/api/v1/gallery/status", GalleryStatusSnapshot.serializer())

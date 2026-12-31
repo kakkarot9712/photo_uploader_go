@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -60,6 +61,7 @@ import dev.photovault.app.AppContainer
 import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.data.FolderCacheLogic
 import dev.photovault.app.ui.components.BadgeTone
+import dev.photovault.app.ui.components.ConfirmDeleteDialog
 import dev.photovault.app.ui.components.EmptyStateView
 import dev.photovault.app.ui.components.ErrorBanner
 import dev.photovault.app.ui.components.StatusBadge
@@ -84,6 +86,8 @@ fun PhotosScreen(
     var showNewFolder by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
     var newFolderError by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteFolder by remember { mutableStateOf<String?>(null) }
+    var deletingFolder by remember { mutableStateOf(false) }
 
     val allDirectFolders = remember(folderCache.folders, currentFolder) {
         FolderCacheLogic.directChildren(currentFolder, folderCache.folders)
@@ -157,6 +161,18 @@ fun PhotosScreen(
                     }
                 },
                 actions = {
+                    if (currentFolder.isNotEmpty()) {
+                        IconButton(
+                            onClick = { pendingDeleteFolder = currentFolder },
+                            enabled = !deletingFolder,
+                        ) {
+                            Icon(
+                                Icons.Outlined.Delete,
+                                contentDescription = "Delete current folder",
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
                     IconButton(onClick = {
                         showNewFolder = !showNewFolder
                         newFolderError = null
@@ -365,12 +381,58 @@ fun PhotosScreen(
                                     currentFolder = folder
                                     filterQuery = ""
                                 },
+                                onDeleteClick = { pendingDeleteFolder = folder },
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    pendingDeleteFolder?.let { target ->
+        val isLocalOnly = target in folderCache.localCreatedFolders
+        ConfirmDeleteDialog(
+            title = "Delete folder \"${UploadPolicy.folderLeafName(target)}\"?",
+            message = if (isLocalOnly) {
+                "Remove this local-only folder from your device cache?"
+            } else {
+                "This permanently deletes all photos and subfolders inside \"${target.trimEnd('/')}\" from Cloudflare R2 and schedules an Immich gallery refresh."
+            },
+            confirmLabel = if (isLocalOnly) "Remove" else "Delete permanently",
+            onDismiss = {
+                if (!deletingFolder) pendingDeleteFolder = null
+            },
+            onConfirm = {
+                if (deletingFolder) return@ConfirmDeleteDialog
+                deletingFolder = true
+                scope.launch {
+                    container.photosRepository.deleteFolder(target, isLocalOnly = isLocalOnly)
+                        .onSuccess { res ->
+                            val msg = when {
+                                isLocalOnly -> "Removed local folder ${UploadPolicy.folderLeafName(target)}."
+                                res.failedCount > 0 -> "Deleted ${res.deletedCount} file(s); ${res.failedCount} failed."
+                                res.hasMore -> "Deleted ${res.deletedCount} file(s). Delete again to remove remaining files."
+                                else -> "Deleted ${UploadPolicy.folderLeafName(target)} (${res.deletedCount} file(s))."
+                            }
+                            snackbarHostState.showSnackbar(msg)
+                            if (currentFolder == target && res.failedCount == 0 && !res.hasMore) {
+                                val parts = target.trimEnd('/').split('/').filter { it.isNotEmpty() }
+                                currentFolder = if (parts.size > 1) parts.dropLast(1).joinToString("/") + "/" else ""
+                            }
+                            if (!isLocalOnly) {
+                                container.storageRepository.refresh(forceRefresh = true)
+                                container.gallerySyncRepository.refresh()
+                            }
+                        }
+                        .onFailure { err ->
+                            snackbarHostState.showSnackbar(err.message ?: "Failed to delete folder.")
+                        }
+                    deletingFolder = false
+                    pendingDeleteFolder = null
+                }
+            },
+        )
     }
 }
 
@@ -379,6 +441,7 @@ private fun FolderRowCard(
     folder: String,
     isLocalOnly: Boolean,
     onClick: () -> Unit,
+    onDeleteClick: () -> Unit,
 ) {
     Card(
         modifier = Modifier
@@ -421,7 +484,15 @@ private fun FolderRowCard(
             }
             if (isLocalOnly) {
                 StatusBadge(label = "Local", tone = BadgeTone.INFO)
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
+            }
+            IconButton(onClick = onDeleteClick) {
+                Icon(
+                    imageVector = Icons.Outlined.Delete,
+                    contentDescription = "Delete folder ${UploadPolicy.folderLeafName(folder)}",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(20.dp),
+                )
             }
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,

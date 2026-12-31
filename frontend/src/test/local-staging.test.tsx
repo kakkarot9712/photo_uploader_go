@@ -323,4 +323,142 @@ describe('local-first staging upload mode', () => {
     expect(await screen.findByText('Staged')).toBeInTheDocument();
     expect(attempts).toBe(2);
   });
+
+  it('renders mergerfs, rclone, and photo-vault memory activity on the dashboard', async () => {
+    window.history.pushState({}, '', '/');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/auth/session')) {
+          return new Response(
+            JSON.stringify({
+              authenticated: true,
+              username: 'admin',
+              csrfToken: 'csrf-mem',
+              expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/meta')) {
+          return new Response(
+            JSON.stringify({
+              version: '1.0.0',
+              maxUploadSizeBytes: 100 * 1024 * 1024,
+              maxBatchSize: 100,
+              maxStorageBytes: 30 * 1024 * 1024 * 1024,
+              allowedMimeTypes: ['image/jpeg'],
+              presignedUrlTtlSeconds: 600,
+              localStagingEnabled: true,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/v1/storage/usage')) {
+          return new Response(
+            JSON.stringify({
+              totalBytes: 1024,
+              objectCount: 1,
+              quotaBytes: 1024 * 1024,
+              remainingBytes: 1024 * 1024 - 1024,
+              reservedBytes: 0,
+              cachedAt: new Date().toISOString(),
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/gallery/status')) {
+          return new Response(
+            JSON.stringify({ pending: false, syncInProgress: false, consecutiveFailures: 0 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/storage/staging')) {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              staging: {
+                usedBytes: 16 * 1024 * 1024,
+                maxBytes: 2 * 1024 * 1024 * 1024,
+                pendingFiles: 1,
+                processingFiles: 2,
+                cleanupPendingFiles: 0,
+                healthy: true,
+              },
+              memory: {
+                supported: true,
+                sampledAt: new Date().toISOString(),
+                windowSeconds: 900,
+                leakWarning: 'mergerfs RSS grew significantly over the monitoring window',
+                system: {
+                  totalBytes: 4 * 1024 * 1024 * 1024,
+                  usedBytes: 1.5 * 1024 * 1024 * 1024,
+                  availableBytes: 2.5 * 1024 * 1024 * 1024,
+                  cachedBytes: 512 * 1024 * 1024,
+                  swapTotalBytes: 2 * 1024 * 1024 * 1024,
+                  swapUsedBytes: 0,
+                },
+                mergerfs: {
+                  found: true,
+                  pid: 412,
+                  rssBytes: 90 * 1024 * 1024,
+                  swapBytes: 0,
+                  threads: 12,
+                  deltaBytes: 50 * 1024 * 1024,
+                },
+                rclone: {
+                  found: true,
+                  pid: 318,
+                  rssBytes: 64 * 1024 * 1024,
+                  swapBytes: 0,
+                  threads: 9,
+                  deltaBytes: 2 * 1024 * 1024,
+                },
+                photoVault: {
+                  pid: 510,
+                  rssBytes: 28 * 1024 * 1024,
+                  swapBytes: 0,
+                  goHeapAllocBytes: 9 * 1024 * 1024,
+                  goHeapInuseBytes: 12 * 1024 * 1024,
+                  goSysBytes: 20 * 1024 * 1024,
+                  goroutines: 18,
+                  deltaBytes: 0,
+                },
+                history: [
+                  {
+                    ts: 1000,
+                    mergerfsRssBytes: 40 * 1024 * 1024,
+                    rcloneRssBytes: 62 * 1024 * 1024,
+                    photoVaultRssBytes: 28 * 1024 * 1024,
+                    systemUsedBytes: 1024 * 1024 * 1024,
+                  },
+                  {
+                    ts: 1900,
+                    mergerfsRssBytes: 90 * 1024 * 1024,
+                    rcloneRssBytes: 64 * 1024 * 1024,
+                    photoVaultRssBytes: 28 * 1024 * 1024,
+                    systemUsedBytes: 1.5 * 1024 * 1024 * 1024,
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }),
+    );
+
+    render(<App />);
+    expect(await screen.findByText('Memory & Mount Activity')).toBeInTheDocument();
+    expect(screen.getByText('Check leak')).toBeInTheDocument();
+    expect(screen.getByText('mergerfs')).toBeInTheDocument();
+    expect(screen.getByText('rclone')).toBeInTheDocument();
+    expect(screen.getByText('photo-vault')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'mergerfs RSS trend' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Flush memory' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Flush + rclone cache' })).toBeInTheDocument();
+  });
 });
