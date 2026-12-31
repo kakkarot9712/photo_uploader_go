@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -680,6 +681,216 @@ func TestImmichClientAndWorkerAlbumSync(t *testing.T) {
 	}
 	if addedByAlbumID["alb-new"][0] != "asset-2" {
 		t.Fatalf("unexpected new album assets: %v", addedByAlbumID["alb-new"])
+	}
+}
+
+func TestAlbumSyncConcurrentBatchesNoDuplicateAlbum(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		albums         []ImmichAlbum
+		createdAlbums  []string
+		addedByAlbumID = make(map[string][]string)
+		nextAlbumNum   int
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/albums":
+			// Slight delay to widen any race window if album resolution isn't serialized.
+			time.Sleep(15 * time.Millisecond)
+			mu.Lock()
+			snapshot := append([]ImmichAlbum(nil), albums...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(snapshot)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/albums":
+			var body struct {
+				AlbumName string `json:"albumName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			time.Sleep(25 * time.Millisecond)
+			mu.Lock()
+			nextAlbumNum++
+			created := ImmichAlbum{
+				ID:        fmt.Sprintf("alb-alice-%d", nextAlbumNum),
+				AlbumName: body.AlbumName,
+			}
+			albums = append(albums, created)
+			createdAlbums = append(createdAlbums, body.AlbumName)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(created)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			var body struct {
+				OriginalFileName string `json:"originalFileName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"assets": map[string]any{
+					"items": []map[string]string{
+						{
+							"id":               "asset-" + body.OriginalFileName,
+							"originalFileName": body.OriginalFileName,
+							"originalPath":     "/mnt/r2/galleries/personal/Alice/" + body.OriginalFileName,
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/albums/") && strings.HasSuffix(r.URL.Path, "/assets"):
+			albumID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/albums/"), "/assets")
+			var body struct {
+				IDs []string `json:"ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			addedByAlbumID[albumID] = append(addedByAlbumID[albumID], body.IDs...)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	im := NewImmichClient(ImmichConfig{
+		BaseURL:   ts.URL,
+		APIKey:    "secret",
+		LibraryID: "lib-1",
+	})
+	w := NewWorker(st, &fakeRclone{}, im, logger, 0)
+	w.SetR2Prefix("galleries/personal/")
+	w.SetAlbumSyncDelays([]time.Duration{0, 20 * time.Millisecond})
+
+	// Simulate 200 photos uploaded in two overlapping batches of 100 into a new "Alice" folder.
+	batch1 := make([]string, 100)
+	batch2 := make([]string, 100)
+	for i := range 100 {
+		batch1[i] = fmt.Sprintf("galleries/personal/Alice/batch1-%03d.jpg", i)
+		batch2[i] = fmt.Sprintf("galleries/personal/Alice/batch2-%03d.jpg", i)
+	}
+
+	// Launch both album sync goroutines concurrently (as executeSync does when batches complete back-to-back).
+	w.scheduleAlbumSync(ctx, batch1)
+	w.scheduleAlbumSync(ctx, batch2)
+	w.albumWG.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(createdAlbums) != 1 || createdAlbums[0] != "Alice" {
+		t.Fatalf("expected exactly 1 Alice album created, got %v", createdAlbums)
+	}
+	if len(addedByAlbumID["alb-alice-1"]) != 200 {
+		t.Fatalf("expected all 200 assets in alb-alice-1, got %d (albums: %v)", len(addedByAlbumID["alb-alice-1"]), albums)
+	}
+}
+
+func TestAlbumSyncEvictsDeletedCachedAlbum(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		albums         []ImmichAlbum
+		nextAlbumNum   int
+		failFirstAdd   = true
+		addedByAlbumID = make(map[string][]string)
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/albums":
+			mu.Lock()
+			snapshot := append([]ImmichAlbum(nil), albums...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(snapshot)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/albums":
+			var body struct {
+				AlbumName string `json:"albumName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			nextAlbumNum++
+			created := ImmichAlbum{
+				ID:        fmt.Sprintf("alb-alice-%d", nextAlbumNum),
+				AlbumName: body.AlbumName,
+			}
+			albums = append(albums, created)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(created)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			var body struct {
+				OriginalFileName string `json:"originalFileName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"assets": map[string]any{
+					"items": []map[string]string{
+						{
+							"id":               "asset-" + body.OriginalFileName,
+							"originalFileName": body.OriginalFileName,
+							"originalPath":     "/mnt/r2/galleries/personal/Alice/" + body.OriginalFileName,
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/albums/") && strings.HasSuffix(r.URL.Path, "/assets"):
+			albumID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/albums/"), "/assets")
+			mu.Lock()
+			shouldFail := failFirstAdd && albumID == "alb-alice-1"
+			if shouldFail {
+				failFirstAdd = false
+				albums = nil // simulate user deleting the album in Immich
+			}
+			mu.Unlock()
+			if shouldFail {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var body struct {
+				IDs []string `json:"ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			addedByAlbumID[albumID] = append(addedByAlbumID[albumID], body.IDs...)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	im := NewImmichClient(ImmichConfig{
+		BaseURL:   ts.URL,
+		APIKey:    "secret",
+		LibraryID: "lib-1",
+	})
+	w := NewWorker(st, &fakeRclone{}, im, logger, 0)
+	w.SetR2Prefix("galleries/personal/")
+	w.SetAlbumSyncDelays([]time.Duration{0, 10 * time.Millisecond})
+
+	w.scheduleAlbumSync(ctx, []string{"galleries/personal/Alice/photo1.jpg"})
+	w.albumWG.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(addedByAlbumID["alb-alice-2"]) != 1 {
+		t.Fatalf("expected asset added to recreated alb-alice-2, got %v", addedByAlbumID)
 	}
 }
 

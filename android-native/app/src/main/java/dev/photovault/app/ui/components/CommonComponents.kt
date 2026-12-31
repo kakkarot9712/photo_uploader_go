@@ -10,17 +10,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material3.AlertDialog
@@ -30,11 +36,16 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -50,7 +61,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -177,7 +190,7 @@ fun EmptyStateView(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FolderBrowserCard(
     currentFolder: String,
@@ -195,6 +208,16 @@ fun FolderBrowserCard(
     var showNewFolder by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
     var newFolderError by remember { mutableStateOf<String?>(null) }
+    var folderMenuExpanded by remember { mutableStateOf(false) }
+    var filterQuery by remember { mutableStateOf("") }
+    val focusManager = LocalFocusManager.current
+
+    val subtitle = buildList {
+        if (!syncStatusText.isNullOrBlank()) add(syncStatusText)
+        if (subfolders.isNotEmpty()) {
+            add("${subfolders.size} folder${if (subfolders.size == 1) "" else "s"}")
+        }
+    }.joinToString(" • ")
 
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -220,14 +243,15 @@ fun FolderBrowserCard(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Text(
-                        text = UploadPolicy.folderDisplayLabel(currentFolder) +
-                            (if (!syncStatusText.isNullOrBlank()) " • $syncStatusText" else ""),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    if (subtitle.isNotEmpty()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 IconButton(onClick = { showNewFolder = !showNewFolder }) {
                     Icon(Icons.Outlined.CreateNewFolder, contentDescription = "New folder")
@@ -333,30 +357,212 @@ fun FolderBrowserCard(
                 )
             }
 
-            if (subfolders.isNotEmpty()) {
+            if (subfolders.isNotEmpty() || currentFolder.isNotEmpty()) {
+                val trimmedQuery = filterQuery.trim().lowercase()
+                val showRootOption = trimmedQuery.isEmpty() ||
+                    UploadPolicy.folderDisplayLabel("").lowercase().contains(trimmedQuery) ||
+                    "root".contains(trimmedQuery)
+                val filteredSubfolders = remember(subfolders, trimmedQuery) {
+                    if (trimmedQuery.isEmpty()) {
+                        subfolders
+                    } else {
+                        subfolders.filter { folder ->
+                            UploadPolicy.folderLeafName(folder).lowercase().contains(trimmedQuery) ||
+                                folder.lowercase().contains(trimmedQuery)
+                        }
+                    }
+                }
+                val closeMenu: () -> Unit = {
+                    folderMenuExpanded = false
+                    filterQuery = ""
+                    focusManager.clearFocus()
+                }
+
                 Spacer(Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ExposedDropdownMenuBox(
+                    expanded = folderMenuExpanded,
+                    onExpandedChange = { expanded ->
+                        folderMenuExpanded = expanded
+                        if (!expanded) {
+                            filterQuery = ""
+                            focusManager.clearFocus()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    subfolders.forEach { folder ->
-                        FilterChip(
-                            selected = folder == currentFolder,
-                            onClick = { onSelectFolder(folder) },
-                            label = {
+                    OutlinedTextField(
+                        value = if (folderMenuExpanded) filterQuery else UploadPolicy.folderDisplayLabel(currentFolder),
+                        onValueChange = { next ->
+                            filterQuery = next
+                            if (!folderMenuExpanded) {
+                                folderMenuExpanded = true
+                            }
+                        },
+                        placeholder = if (folderMenuExpanded) {
+                            {
                                 Text(
-                                    text = UploadPolicy.folderLeafName(folder),
+                                    text = "Search folders… (${UploadPolicy.folderDisplayLabel(currentFolder)})",
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                            },
-                            leadingIcon = {
-                                Icon(Icons.Outlined.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
-                            },
-                        )
+                            }
+                        } else {
+                            null
+                        },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = when {
+                                    folderMenuExpanded -> Icons.Outlined.Search
+                                    currentFolder.isEmpty() -> Icons.Rounded.Home
+                                    else -> Icons.Outlined.Folder
+                                },
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        trailingIcon = {
+                            if (folderMenuExpanded && filterQuery.isNotEmpty()) {
+                                IconButton(onClick = { filterQuery = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Clear filter",
+                                    )
+                                }
+                            } else {
+                                ExposedDropdownMenuDefaults.TrailingIcon(expanded = folderMenuExpanded)
+                            }
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors(),
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier
+                            .menuAnchor(MenuAnchorType.PrimaryEditable)
+                            .fillMaxWidth(),
+                    )
+                    ExposedDropdownMenu(
+                        expanded = folderMenuExpanded,
+                        onDismissRequest = closeMenu,
+                        modifier = Modifier.heightIn(max = 260.dp),
+                    ) {
+                        if (showRootOption) {
+                            val rootSelected = currentFolder.isEmpty()
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = UploadPolicy.folderDisplayLabel(""),
+                                        fontWeight = if (rootSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (rootSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Home,
+                                        contentDescription = null,
+                                        tint = if (rootSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                },
+                                trailingIcon = if (rootSelected) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Selected",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    closeMenu()
+                                    onSelectFolder("")
+                                },
+                                contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding,
+                            )
+                        }
+
+                        if (filteredSubfolders.isNotEmpty()) {
+                            if (showRootOption) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            }
+                            filteredSubfolders.forEach { folder ->
+                                val selected = folder == currentFolder
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = UploadPolicy.folderLeafName(folder),
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Folder,
+                                            contentDescription = null,
+                                            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    },
+                                    trailingIcon = if (selected) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "Selected",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    onClick = {
+                                        closeMenu()
+                                        onSelectFolder(folder)
+                                    },
+                                    contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding,
+                                )
+                            }
+                        } else if (trimmedQuery.isNotEmpty() && !showRootOption) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "No folders match \"${filterQuery.trim()}\"",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
+                                enabled = false,
+                                onClick = {},
+                                contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding,
+                            )
+                        } else if (!loading && subfolders.isEmpty()) {
+                            if (showRootOption) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "No subfolders",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                },
+                                enabled = false,
+                                onClick = {},
+                                contentPadding = ExposedDropdownMenuDefaults.ItemContentPadding,
+                            )
+                        }
                     }
                 }
-            } else if (!loading && currentFolder.isEmpty()) {
+            } else if (!loading) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = "Custom folders are mirrored automatically into Immich albums after upload.",

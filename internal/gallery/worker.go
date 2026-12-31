@@ -2,6 +2,7 @@ package gallery
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"path"
 	"regexp"
@@ -70,6 +71,8 @@ type Worker struct {
 	stopCh         chan struct{}
 	doneCh         chan struct{}
 	albumWG        sync.WaitGroup
+	albumMu        sync.Mutex
+	albumIDs       map[string]string
 	started        bool
 }
 
@@ -536,8 +539,6 @@ func (w *Worker) syncAlbumsWithRetries(
 	for album, keys := range grouped {
 		pending[album] = append([]string(nil), keys...)
 	}
-	albumIDs := make(map[string]string, len(grouped))
-	albumsListed := false
 
 	for attempt, delay := range delays {
 		if len(pending) == 0 {
@@ -554,23 +555,6 @@ func (w *Worker) syncAlbumsWithRetries(
 				return
 			case <-timer.C:
 			}
-		}
-
-		if !albumsListed {
-			existing, err := syncer.ListAlbums(ctx)
-			if err != nil {
-				w.logger.Warn("immich album sync warning: failed to list albums",
-					slog.Int("attempt", attempt+1),
-					slog.String("error", err.Error()),
-				)
-				continue
-			}
-			for _, a := range existing {
-				if a.AlbumName != "" && a.ID != "" {
-					albumIDs[a.AlbumName] = a.ID
-				}
-			}
-			albumsListed = true
 		}
 
 		for albumName, keys := range pending {
@@ -594,21 +578,18 @@ func (w *Worker) syncAlbumsWithRetries(
 			}
 
 			if len(foundIDs) > 0 {
-				albumID := albumIDs[albumName]
-				if albumID == "" {
-					created, err := syncer.CreateAlbum(ctx, albumName)
-					if err != nil {
-						w.logger.Warn("immich album sync warning: failed to create album",
-							slog.String("album", albumName),
-							slog.String("error", err.Error()),
-						)
-						pending[albumName] = keys
-						continue
-					}
-					albumID = created.ID
-					albumIDs[albumName] = albumID
+				albumID, err := w.resolveOrCreateAlbumID(ctx, syncer, albumName)
+				if err != nil {
+					w.logger.Warn("immich album sync warning: failed to resolve or create album",
+						slog.String("album", albumName),
+						slog.Int("attempt", attempt+1),
+						slog.String("error", err.Error()),
+					)
+					pending[albumName] = keys
+					continue
 				}
 				if err := syncer.AddAssetsToAlbum(ctx, albumID, foundIDs); err != nil {
+					w.evictAlbumID(albumName, albumID)
 					w.logger.Warn("immich album sync warning: failed to add assets to album",
 						slog.String("album", albumName),
 						slog.Int("asset_count", len(foundIDs)),
@@ -641,6 +622,68 @@ func (w *Worker) syncAlbumsWithRetries(
 			slog.Int("remaining_albums", len(pending)),
 			slog.Int("remaining_assets", remaining),
 		)
+	}
+}
+
+// resolveOrCreateAlbumID serializes album lookup and creation across concurrent
+// album sync goroutines so overlapping upload batches never create duplicate
+// Immich albums for the same R2 folder name.
+func (w *Worker) resolveOrCreateAlbumID(ctx context.Context, syncer AlbumSyncer, albumName string) (string, error) {
+	w.albumMu.Lock()
+	defer w.albumMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if id := w.albumIDs[albumName]; id != "" {
+		return id, nil
+	}
+
+	// Refresh from Immich before creating so albums created by another batch,
+	// a retried request, or directly in Immich are reused instead of duplicated.
+	existing, err := syncer.ListAlbums(ctx)
+	if err != nil {
+		return "", fmt.Errorf("list albums: %w", err)
+	}
+	fresh := make(map[string]string, len(existing)+1)
+	seenCached := make(map[string]bool)
+	for _, a := range existing {
+		if a.AlbumName == "" || a.ID == "" {
+			continue
+		}
+		if w.albumIDs[a.AlbumName] == a.ID {
+			fresh[a.AlbumName] = a.ID
+			seenCached[a.AlbumName] = true
+			continue
+		}
+		if !seenCached[a.AlbumName] {
+			if _, already := fresh[a.AlbumName]; !already {
+				fresh[a.AlbumName] = a.ID
+			}
+		}
+	}
+	w.albumIDs = fresh
+
+	if id := w.albumIDs[albumName]; id != "" {
+		return id, nil
+	}
+
+	created, err := syncer.CreateAlbum(ctx, albumName)
+	if err != nil {
+		return "", fmt.Errorf("create album: %w", err)
+	}
+	if created == nil || created.ID == "" {
+		return "", fmt.Errorf("immich create album returned empty id for %q", albumName)
+	}
+	w.albumIDs[albumName] = created.ID
+	return created.ID, nil
+}
+
+func (w *Worker) evictAlbumID(albumName, albumID string) {
+	w.albumMu.Lock()
+	defer w.albumMu.Unlock()
+	if w.albumIDs[albumName] == albumID {
+		delete(w.albumIDs, albumName)
 	}
 }
 
