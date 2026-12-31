@@ -58,6 +58,8 @@ type Worker struct {
 	immich          ImmichController
 	logger          *slog.Logger
 	debounce        time.Duration
+	minScanCooldown time.Duration
+	maxScanWait     time.Duration
 	baseRetry       time.Duration
 	maxRetry        time.Duration
 	r2Prefix        string
@@ -66,6 +68,7 @@ type Worker struct {
 
 	mu                    sync.Mutex
 	state                 store.GallerySyncState
+	pendingSince          time.Time
 	syncInProgress        bool
 	wakeCh                chan struct{}
 	stopOnce              sync.Once
@@ -146,6 +149,22 @@ func (w *Worker) SetAlbumSyncDelays(delays []time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.albumSyncDelays = append([]time.Duration(nil), delays...)
+}
+
+// SetScanCoalesceBounds configures a minimum cooldown between consecutive debounced
+// Immich scans and a maximum wait before flushing a continuous upload burst.
+// Manual TriggerNow requests bypass both debounce and cooldown.
+func (w *Worker) SetScanCoalesceBounds(minCooldown, maxWait time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if minCooldown < 0 {
+		minCooldown = 0
+	}
+	if maxWait < 0 {
+		maxWait = 0
+	}
+	w.minScanCooldown = minCooldown
+	w.maxScanWait = maxWait
 }
 
 // SetRetryBounds overrides backoff bounds (used in tests).
@@ -233,17 +252,40 @@ func (w *Worker) Status() StatusSnapshot {
 func (w *Worker) enqueue(ctx context.Context, reason string, affectedKeys []string, delay time.Duration) error {
 	w.mu.Lock()
 	now := w.now()
-	next := now.Add(delay)
+	wasPending := w.state.Pending
+	if !wasPending || w.pendingSince.IsZero() {
+		w.pendingSince = now
+	}
 	w.state.Pending = true
 	if reason != "" {
 		w.state.PendingReason = reason
 	}
 	w.state.AffectedPaths = mergePaths(w.state.AffectedPaths, affectedKeys)
 	w.state.LastScanRequestedAt = &now
-	// For debounced requests, push the next attempt out to coalesce bursts.
-	// For immediate triggers (delay == 0), pull it forward to now.
-	if delay == 0 || w.state.NextAttemptAt == nil || next.After(*w.state.NextAttemptAt) {
+
+	if delay == 0 {
+		// Immediate manual trigger bypasses debounce and cooldown.
+		next := now
 		w.state.NextAttemptAt = &next
+	} else {
+		candidate := now.Add(delay)
+		var cooldownReady time.Time
+		if w.minScanCooldown > 0 && w.state.LastScanCompletedAt != nil {
+			cooldownReady = w.state.LastScanCompletedAt.Add(w.minScanCooldown)
+		}
+		if w.maxScanWait > 0 {
+			maxDue := w.pendingSince.Add(w.maxScanWait)
+			if candidate.After(maxDue) {
+				candidate = maxDue
+			}
+		}
+		// Never fire a debounced scan before the minimum cooldown has elapsed.
+		if !cooldownReady.IsZero() && candidate.Before(cooldownReady) {
+			candidate = cooldownReady
+		}
+		if w.state.NextAttemptAt == nil || candidate.After(*w.state.NextAttemptAt) {
+			w.state.NextAttemptAt = &candidate
+		}
 	}
 	w.state.UpdatedAt = now
 	snapshot := w.state
@@ -354,11 +396,17 @@ func (w *Worker) runOnce(ctx context.Context) {
 		newerRequested := w.state.LastScanRequestedAt != nil && reqAt != nil && w.state.LastScanRequestedAt.After(*reqAt)
 		if !newerRequested {
 			w.state.Pending = false
+			w.pendingSince = time.Time{}
 			w.state.PendingReason = ""
 			w.state.AffectedPaths = nil
 			w.state.NextAttemptAt = nil
 		} else {
-			next := now.Add(w.debounce)
+			wait := w.debounce
+			if w.minScanCooldown > wait {
+				wait = w.minScanCooldown
+			}
+			next := now.Add(wait)
+			w.pendingSince = now
 			w.state.NextAttemptAt = &next
 		}
 		w.state.LastScanCompletedAt = &now

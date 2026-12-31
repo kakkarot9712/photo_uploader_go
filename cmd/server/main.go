@@ -143,6 +143,15 @@ func runServer() error {
 
 	syncWorker := gallery.NewWorker(st, rcloneClient, immichClient, logger, cfg.GalleryScanDebounce)
 	syncWorker.SetR2Prefix(cfg.R2Prefix)
+	minCooldown := 30 * time.Second
+	if cfg.GalleryScanDebounce > minCooldown {
+		minCooldown = cfg.GalleryScanDebounce
+	}
+	maxWait := 2 * time.Minute
+	if minCooldown > maxWait {
+		maxWait = minCooldown
+	}
+	syncWorker.SetScanCoalesceBounds(minCooldown, maxWait)
 	if err := syncWorker.Start(ctx); err != nil {
 		return fmt.Errorf("start gallery sync worker: %w", err)
 	}

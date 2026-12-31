@@ -22,10 +22,14 @@ TasksMax=64
 # Hardening
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectSystem=strict
+# ProtectSystem=full (not strict with separate ReadWritePaths for staging and staging-tmp):
+# systemd creates a separate bind mount per ReadWritePaths entry, which causes atomic
+# os.Rename() from /mnt/photo-staging-tmp to /mnt/photo-staging to fail with EXDEV
+# ("invalid cross-device link") even when both reside on the same physical filesystem.
+# /mnt/immich-r2 and /mnt/immich-union remain enforced read-only by their FUSE mounts.
+ProtectSystem=full
 ProtectHome=true
-# Leading '-' allows startup even before optional local-staging directories exist.
-ReadWritePaths=/var/lib/photo-vault -/mnt/photo-staging -/mnt/photo-staging-tmp
+ReadWritePaths=/var/lib/photo-vault
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

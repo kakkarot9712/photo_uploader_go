@@ -1475,3 +1475,103 @@ func TestCheckMergerFSHealth(t *testing.T) {
 		t.Fatalf("ConfirmObjectReadable failed: %v, %v", fi, err)
 	}
 }
+
+func TestImmichIsLibraryScanRunningModernAndLegacy(t *testing.T) {
+	ctx := context.Background()
+
+	// Modern GET /api/queues endpoint returns active/waiting counts.
+	modern := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/queues":
+			_, _ = w.Write([]byte(`[
+				{"name":"thumbnailGeneration","statistics":{"active":2,"waiting":10}},
+				{"name":"library","statistics":{"active":1,"waiting":0}}
+			]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer modern.Close()
+	cModern := NewImmichClient(ImmichConfig{BaseURL: modern.URL, APIKey: "k", LibraryID: "lib-1"})
+	running, supported, err := cModern.IsLibraryScanRunning(ctx)
+	if err != nil || !supported || !running {
+		t.Fatalf("expected modern queue running=true supported=true err=nil, got running=%v supported=%v err=%v", running, supported, err)
+	}
+
+	// Fallback to legacy GET /api/jobs when /api/queues returns 404.
+	legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/queues":
+			w.WriteHeader(http.StatusNotFound)
+		case "/api/jobs":
+			_, _ = w.Write([]byte(`{"library":{"jobCounts":{"active":0,"waiting":2,"delayed":0}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer legacy.Close()
+	cLegacy := NewImmichClient(ImmichConfig{BaseURL: legacy.URL, APIKey: "k", LibraryID: "lib-1"})
+	running, supported, err = cLegacy.IsLibraryScanRunning(ctx)
+	if err != nil || !supported || !running {
+		t.Fatalf("expected legacy jobs fallback running=true supported=true err=nil, got running=%v supported=%v err=%v", running, supported, err)
+	}
+}
+
+func TestWorkerEnforcesMinCooldownAndMaxWait(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	now := time.Date(2026, 12, 31, 22, 0, 0, 0, time.UTC)
+	w := NewWorker(st, &fakeRclone{}, &fakeImmich{}, logger, 5*time.Second)
+	w.SetClock(func() time.Time { return now })
+	w.SetScanCoalesceBounds(30*time.Second, 20*time.Second)
+
+	// 1. First request schedules at now + debounce (5s).
+	if err := w.RequestSync(ctx, "upload", []string{"a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := *w.Status().NextAttemptAt; !got.Equal(now.Add(5 * time.Second)) {
+		t.Fatalf("expected first nextAttemptAt=%v, got %v", now.Add(5*time.Second), got)
+	}
+
+	// 2. Repeated requests during a continuous burst cap at pendingSince + maxScanWait (20s).
+	now = now.Add(18 * time.Second)
+	if err := w.RequestSync(ctx, "upload", []string{"b.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	wantMax := time.Date(2026, 12, 31, 22, 0, 20, 0, time.UTC)
+	if got := *w.Status().NextAttemptAt; !got.Equal(wantMax) {
+		t.Fatalf("expected max-wait capped nextAttemptAt=%v, got %v", wantMax, got)
+	}
+
+	// 3. After a completed scan, a debounced upload request respects minScanCooldown (30s) even with 5s debounce.
+	w.mu.Lock()
+	completedAt := now
+	w.state.Pending = false
+	w.pendingSince = time.Time{}
+	w.state.LastScanCompletedAt = &completedAt
+	w.state.NextAttemptAt = nil
+	w.mu.Unlock()
+
+	now = now.Add(2 * time.Second)
+	if err := w.RequestSync(ctx, "upload", []string{"c.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	wantCooldown := completedAt.Add(30 * time.Second)
+	if got := *w.Status().NextAttemptAt; !got.Equal(wantCooldown) {
+		t.Fatalf("expected cooldown nextAttemptAt=%v, got %v", wantCooldown, got)
+	}
+
+	// 4. Manual TriggerNow bypasses both debounce and cooldown.
+	if err := w.TriggerNow(ctx, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	if got := *w.Status().NextAttemptAt; !got.Equal(now) {
+		t.Fatalf("expected manual trigger nextAttemptAt=%v, got %v", now, got)
+	}
+}

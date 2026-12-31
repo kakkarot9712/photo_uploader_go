@@ -17,7 +17,8 @@ import (
 // Verified endpoints against https://api.immich.app/:
 //   - POST /api/libraries/{id}/scan         (stable; requires library.update)
 //   - GET  /api/libraries/{id}/statistics   (library asset statistics)
-//   - GET  /api/jobs                        (legacy/deprecated queue status; used best-effort for overlap detection)
+//   - GET  /api/queues                      (current queue status; falls back to legacy GET /api/jobs)
+//   - GET  /api/jobs                        (legacy/deprecated queue status fallback for overlap detection)
 //   - GET  /api/albums                      (list albums)
 //   - POST /api/albums                      (create album matching R2 folder prefix)
 //   - PUT  /api/albums/{id}/assets          (add indexed external-library asset IDs to album)
@@ -85,10 +86,63 @@ func (c *ImmichClient) ScanLibrary(ctx context.Context) error {
 	return nil
 }
 
-// IsLibraryScanRunning performs a best-effort check via GET /api/jobs to determine whether
-// the Immich library queue currently has active or waiting jobs.
-// Returns (false, false, nil) if the endpoint is unavailable/unsupported on the deployed Immich version.
+// IsLibraryScanRunning performs a best-effort check via GET /api/queues (current Immich API)
+// with fallback to legacy GET /api/jobs to determine whether the Immich library queue
+// currently has active or waiting jobs.
+// Returns (false, false, nil) if neither endpoint is available/supported on the deployed Immich version.
 func (c *ImmichClient) IsLibraryScanRunning(ctx context.Context) (running bool, supported bool, err error) {
+	running, supported, err = c.checkLibraryQueueModern(ctx)
+	if supported || err != nil {
+		return running, supported, err
+	}
+	return c.checkLibraryQueueLegacy(ctx)
+}
+
+func (c *ImmichClient) checkLibraryQueueModern(ctx context.Context) (running bool, supported bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/queues", nil)
+	if err != nil {
+		return false, false, err
+	}
+	c.setAuthHeaders(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false, false, fmt.Errorf("immich queues request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed {
+		return false, false, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false, false, fmt.Errorf("immich queues returned status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return false, true, err
+	}
+
+	var queues []struct {
+		Name       string `json:"name"`
+		Statistics struct {
+			Active  int `json:"active"`
+			Waiting int `json:"waiting"`
+			Delayed int `json:"delayed"`
+		} `json:"statistics"`
+	}
+	if err := json.Unmarshal(body, &queues); err != nil {
+		return false, false, nil
+	}
+	for _, q := range queues {
+		if q.Name == "library" {
+			return (q.Statistics.Active + q.Statistics.Waiting) > 0, true, nil
+		}
+	}
+	return false, false, nil
+}
+
+func (c *ImmichClient) checkLibraryQueueLegacy(ctx context.Context) (running bool, supported bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/jobs", nil)
 	if err != nil {
 		return false, false, err
