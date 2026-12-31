@@ -23,7 +23,7 @@ STAGING_TMP_DIR ?= /mnt/photo-staging-tmp
 BINARY_PATH ?= $(BUILD_DIR)/$(APP_NAME)-linux-arm64
 
 .PHONY: help run build build-arm64 build-all build-arm64-all \
-	service-check-arm64 service-install service-update service-start service-stop service-restart \
+	service-check-arm64 service-install service-update service-sync-env service-start service-stop service-restart \
 	service-status service-logs service-uninstall \
 	frontend-dev frontend-build frontend-test frontend-typecheck \
 	cap-sync cap-android cap-ios \
@@ -40,6 +40,7 @@ help:
 	@echo "systemd service targets (Raspberry Pi linux/arm64, auto-start on reboot):"
 	@echo "  service-install  Install linux/arm64 binary + systemd unit and enable on boot"
 	@echo "  service-update   Rebuild linux/arm64 binary, update unit file, and restart"
+	@echo "  service-sync-env Copy ./.env to $(ENV_FILE) (keeps DATA_DIR) and restart"
 	@echo "  service-start    Start $(SERVICE_NAME) systemd service"
 	@echo "  service-stop     Stop $(SERVICE_NAME) systemd service"
 	@echo "  service-restart  Restart $(SERVICE_NAME) systemd service"
@@ -172,17 +173,43 @@ service-install: service-check-arm64
 	@if [ -d "$(STAGING_DIR)" ]; then sudo chown "$(SERVICE_USER):$(SERVICE_USER)" "$(STAGING_DIR)"; fi
 	@if [ -d "$(STAGING_TMP_DIR)" ]; then sudo chown "$(SERVICE_USER):$(SERVICE_USER)" "$(STAGING_TMP_DIR)"; fi
 	@if [ ! -f "$(ENV_FILE)" ]; then \
-		echo "Creating $(ENV_FILE) from .env.example (edit secrets and DATA_DIR=$(DATA_DIR) before starting if needed)..."; \
-		sudo install -m 600 .env.example "$(ENV_FILE)"; \
+		if [ -f ".env" ]; then \
+			echo "Creating $(ENV_FILE) from ./.env with DATA_DIR=$(DATA_DIR)..."; \
+			sudo install -m 600 .env "$(ENV_FILE)"; \
+		else \
+			echo "Creating $(ENV_FILE) from .env.example — fill in required secrets before starting!"; \
+			sudo install -m 600 .env.example "$(ENV_FILE)"; \
+		fi; \
 		sudo sed -i 's|^DATA_DIR=.*|DATA_DIR=$(DATA_DIR)|' "$(ENV_FILE)"; \
 	else \
 		echo "Keeping existing $(ENV_FILE)"; \
 	fi
 	sudo install -m 644 "$(SERVICE_FILE)" "$(SYSTEMD_DIR)/$(SERVICE_NAME).service"
 	sudo systemctl daemon-reload
-	sudo systemctl enable --now "$(SERVICE_NAME)"
-	@echo "Service $(SERVICE_NAME) (linux/arm64) installed and enabled to start automatically on reboot."
-	@echo "Check status with: make service-status   |   Logs: make service-logs"
+	@if [ -f ".env" ] || sudo grep -qE '^R2_ACCOUNT_ID=.+' "$(ENV_FILE)" 2>/dev/null; then \
+		sudo systemctl enable --now "$(SERVICE_NAME)"; \
+		echo "Service $(SERVICE_NAME) (linux/arm64) installed and enabled to start automatically on reboot."; \
+		echo "Check status with: make service-status   |   Logs: make service-logs"; \
+	else \
+		sudo systemctl enable "$(SERVICE_NAME)"; \
+		echo "Service $(SERVICE_NAME) enabled on boot, but NOT started because $(ENV_FILE) has blank required secrets."; \
+		echo "Run 'make service-sync-env' (if you have ./.env) or edit $(ENV_FILE), then run 'make service-start'."; \
+	fi
+
+service-sync-env:
+	@if [ ! -f ".env" ]; then \
+		echo "Error: ./.env not found in current directory."; \
+		exit 1; \
+	fi
+	sudo mkdir -p "$(ENV_DIR)"
+	sudo install -m 600 .env "$(ENV_FILE)"
+	@if sudo grep -q '^DATA_DIR=' "$(ENV_FILE)"; then \
+		sudo sed -i 's|^DATA_DIR=.*|DATA_DIR=$(DATA_DIR)|' "$(ENV_FILE)"; \
+	else \
+		echo "DATA_DIR=$(DATA_DIR)" | sudo tee -a "$(ENV_FILE)" >/dev/null; \
+	fi
+	sudo systemctl restart "$(SERVICE_NAME)"
+	@echo "Synced ./.env to $(ENV_FILE) (DATA_DIR=$(DATA_DIR)) and restarted $(SERVICE_NAME)."
 
 service-update: service-check-arm64 build-arm64
 	sudo install -m 755 "$(BINARY_PATH)" "$(INSTALL_DIR)/$(APP_NAME)"
