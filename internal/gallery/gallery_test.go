@@ -1032,6 +1032,100 @@ func TestAlbumSyncEvictsDeletedCachedAlbum(t *testing.T) {
 	}
 }
 
+func TestAlbumSyncWaitsWhileLibraryScanRunning(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		jobsChecks  int
+		addedAssets []string
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/jobs":
+			mu.Lock()
+			jobsChecks++
+			active := 1
+			if jobsChecks >= 3 {
+				active = 0
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"library": map[string]any{
+					"jobCounts": map[string]int{"active": active, "waiting": 0, "delayed": 0},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/albums":
+			_ = json.NewEncoder(w).Encode([]ImmichAlbum{{ID: "alb-alice", AlbumName: "Alice"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			mu.Lock()
+			scanDone := jobsChecks >= 3
+			mu.Unlock()
+			if !scanDone {
+				_, _ = w.Write([]byte(`{"assets":{"items":[]}}`))
+				return
+			}
+			var body struct {
+				OriginalFileName string `json:"originalFileName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"assets": map[string]any{
+					"items": []map[string]string{
+						{
+							"id":               "id-" + body.OriginalFileName,
+							"originalFileName": body.OriginalFileName,
+							"originalPath":     "/mnt/r2/galleries/personal/Alice/" + body.OriginalFileName,
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/albums/alb-alice/assets":
+			var body struct {
+				IDs []string `json:"ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			addedAssets = append(addedAssets, body.IDs...)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	im := NewImmichClient(ImmichConfig{
+		BaseURL:   ts.URL,
+		APIKey:    "secret",
+		LibraryID: "lib-1",
+	})
+	w := NewWorker(st, &fakeRclone{}, im, logger, 0)
+	w.SetR2Prefix("galleries/personal/")
+	// Deliberately tiny post-scan delays so the test fails if retries are burned
+	// while the library scan is still active.
+	w.SetAlbumSyncDelays([]time.Duration{0, 10 * time.Millisecond})
+	w.albumScanPollInterval = 15 * time.Millisecond
+
+	w.scheduleAlbumSync(ctx, []string{"galleries/personal/Alice/slow-scan.jpg"})
+	w.albumWG.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(addedAssets) != 1 || addedAssets[0] != "id-slow-scan.jpg" {
+		t.Fatalf("expected asset added after active scan completed, got %v (jobsChecks=%d)", addedAssets, jobsChecks)
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

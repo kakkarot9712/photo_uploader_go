@@ -64,24 +64,28 @@ type Worker struct {
 	albumSyncDelays []time.Duration
 	now             func() time.Time
 
-	mu                 sync.Mutex
-	state              store.GallerySyncState
-	syncInProgress     bool
-	wakeCh             chan struct{}
-	stopOnce           sync.Once
-	stopCh             chan struct{}
-	doneCh             chan struct{}
-	albumWG            sync.WaitGroup
-	albumMu            sync.Mutex
-	albumIDs           map[string]string
-	pendingAlbums      map[string][]string
-	albumDelays        []time.Duration
-	albumRetryAttempt  int
-	albumGeneration    uint64
-	albumNextAttemptAt time.Time
-	albumRunning       bool
-	albumWakeCh        chan struct{}
-	started            bool
+	mu                    sync.Mutex
+	state                 store.GallerySyncState
+	syncInProgress        bool
+	wakeCh                chan struct{}
+	stopOnce              sync.Once
+	stopCh                chan struct{}
+	doneCh                chan struct{}
+	albumWG               sync.WaitGroup
+	albumMu               sync.Mutex
+	albumIDs              map[string]string
+	pendingAlbums         map[string][]string
+	albumDelays           []time.Duration
+	albumScanMaxWait      time.Duration
+	albumScanPollInterval time.Duration
+	albumScanStartedAt    time.Time
+	albumWaitingOnScan    bool
+	albumRetryAttempt     int
+	albumGeneration       uint64
+	albumNextAttemptAt    time.Time
+	albumRunning          bool
+	albumWakeCh           chan struct{}
+	started               bool
 }
 
 // NewWorker creates a new background gallery sync worker.
@@ -93,19 +97,36 @@ func NewWorker(
 	debounce time.Duration,
 ) *Worker {
 	return &Worker{
-		store:           st,
-		rclone:          rclone,
-		immich:          immich,
-		logger:          logger,
-		debounce:        debounce,
-		baseRetry:       5 * time.Second,
-		maxRetry:        15 * time.Minute,
-		albumSyncDelays: []time.Duration{0, 10 * time.Second, 20 * time.Second, 40 * time.Second, 60 * time.Second},
-		now:             func() time.Time { return time.Now().UTC() },
-		wakeCh:          make(chan struct{}, 1),
-		albumWakeCh:     make(chan struct{}, 1),
-		stopCh:          make(chan struct{}),
-		doneCh:          make(chan struct{}),
+		store:     st,
+		rclone:    rclone,
+		immich:    immich,
+		logger:    logger,
+		debounce:  debounce,
+		baseRetry: 5 * time.Second,
+		maxRetry:  15 * time.Minute,
+		// Default retry window covers ~15 minutes after upload/scan because Immich
+		// external-library scans over rclone mounts can take 5+ minutes on low-power hardware.
+		albumSyncDelays: []time.Duration{
+			0,
+			15 * time.Second,
+			30 * time.Second,
+			45 * time.Second,
+			60 * time.Second,
+			60 * time.Second,
+			90 * time.Second,
+			120 * time.Second,
+			120 * time.Second,
+			120 * time.Second,
+			120 * time.Second,
+			120 * time.Second,
+		},
+		albumScanMaxWait:      30 * time.Minute,
+		albumScanPollInterval: 30 * time.Second,
+		now:                   func() time.Time { return time.Now().UTC() },
+		wakeCh:                make(chan struct{}, 1),
+		albumWakeCh:           make(chan struct{}, 1),
+		stopCh:                make(chan struct{}),
+		doneCh:                make(chan struct{}),
 	}
 }
 
@@ -556,6 +577,8 @@ func (w *Worker) scheduleAlbumSync(ctx context.Context, paths []string) {
 	}
 	w.albumDelays = delays
 	w.albumRetryAttempt = 0
+	w.albumScanStartedAt = w.now()
+	w.albumWaitingOnScan = false
 	w.albumGeneration++
 	w.albumNextAttemptAt = w.now().Add(delays[0])
 	startWorker := !w.albumRunning
@@ -685,6 +708,7 @@ func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 				}
 				w.logger.Info("immich album synced from R2 folder",
 					slog.String("album", albumName),
+					slog.String("album_id", albumID),
 					slog.Int("added_assets", len(foundIDs)),
 					slog.Int("pending_assets", len(stillMissing)),
 				)
@@ -697,14 +721,48 @@ func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 			}
 		}
 
+		// If Immich is still actively running a library scan, do not exhaust the
+		// post-scan retry budget while waiting for indexing to finish.
+		scanRunning, scanSupported, scanErr := w.immich.IsLibraryScanRunning(ctx)
+		activeScan := scanErr == nil && scanSupported && scanRunning
+
 		w.albumMu.Lock()
 		if len(w.pendingAlbums) == 0 {
+			w.albumWaitingOnScan = false
 			w.albumRunning = false
 			w.albumMu.Unlock()
 			return
 		}
 		// If a new batch arrived while we were running, immediately retry with its reset schedule.
 		if w.albumGeneration != gen {
+			w.albumMu.Unlock()
+			continue
+		}
+		maxScanWait := w.albumScanMaxWait
+		if maxScanWait <= 0 {
+			maxScanWait = 30 * time.Minute
+		}
+		pollInterval := w.albumScanPollInterval
+		if pollInterval <= 0 {
+			pollInterval = 30 * time.Second
+		}
+		if activeScan && w.now().Sub(w.albumScanStartedAt) < maxScanWait {
+			firstWait := !w.albumWaitingOnScan
+			w.albumWaitingOnScan = true
+			w.albumNextAttemptAt = w.now().Add(pollInterval)
+			w.albumMu.Unlock()
+			if firstWait {
+				w.logger.Info("immich album sync waiting for active library scan",
+					slog.Duration("poll_interval", pollInterval),
+				)
+			}
+			continue
+		}
+		if w.albumWaitingOnScan && !activeScan {
+			// Scan just finished; re-check immediately for newly imported assets.
+			w.albumWaitingOnScan = false
+			w.albumRetryAttempt = 0
+			w.albumNextAttemptAt = w.now()
 			w.albumMu.Unlock()
 			continue
 		}
@@ -716,6 +774,7 @@ func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 				remainingAssets += len(keys)
 			}
 			w.pendingAlbums = nil
+			w.albumWaitingOnScan = false
 			w.albumRunning = false
 			w.albumMu.Unlock()
 			w.logger.Warn("immich album sync finished with unindexed assets remaining",
