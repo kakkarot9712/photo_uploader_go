@@ -5,6 +5,7 @@ package upload
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -537,7 +538,44 @@ func (s *Service) verifyItem(ctx context.Context, item store.UploadItem) (store.
 		return item, false, true
 	}
 	if err := storage.ValidateMagicBytes(item.ContentType, headBytes); err != nil {
-		return reject(err.Error())
+		// Mobile/chat apps frequently save valid WebP/PNG/HEIC/AVIF/GIF images with a
+		// .jpg extension reported as image/jpeg. Accept when the actual bytes match an
+		// allowed MIME type in the same media family; reject and delete anything else.
+		declaredMIME := normalizeMIME(item.ContentType)
+		detectedMIME := storage.DetectMediaMIME(headBytes)
+		if detectedMIME != "" && sameMediaFamily(declaredMIME, detectedMIME) {
+			if _, allowed := s.allowedMIME[detectedMIME]; allowed {
+				s.logger.Warn("upload content type mismatched media signature; accepting allowed format",
+					slog.String("upload_id", item.ID),
+					slog.String("declared_mime", declaredMIME),
+					slog.String("detected_mime", detectedMIME),
+				)
+			} else {
+				logLen := len(headBytes)
+				if logLen > 12 {
+					logLen = 12
+				}
+				s.logger.Warn("upload rejected due to disallowed detected media signature",
+					slog.String("upload_id", item.ID),
+					slog.String("declared_mime", declaredMIME),
+					slog.String("detected_mime", detectedMIME),
+					slog.String("head_hex", hex.EncodeToString(headBytes[:logLen])),
+				)
+				return reject(err.Error())
+			}
+		} else {
+			logLen := len(headBytes)
+			if logLen > 12 {
+				logLen = 12
+			}
+			s.logger.Warn("upload rejected due to invalid media signature",
+				slog.String("upload_id", item.ID),
+				slog.String("declared_mime", declaredMIME),
+				slog.String("detected_mime", detectedMIME),
+				slog.String("head_hex", hex.EncodeToString(headBytes[:logLen])),
+			)
+			return reject(err.Error())
+		}
 	}
 
 	actual := info.Size
@@ -809,4 +847,10 @@ func normalizeMIME(raw string) string {
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
 	return strings.ToLower(strings.TrimSpace(mt))
+}
+
+func sameMediaFamily(a, b string) bool {
+	famA, _, okA := strings.Cut(a, "/")
+	famB, _, okB := strings.Cut(b, "/")
+	return okA && okB && famA != "" && famA == famB
 }

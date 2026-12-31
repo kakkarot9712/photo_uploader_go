@@ -405,6 +405,41 @@ func ValidateMagicBytes(mimeType string, head []byte) error {
 	}
 }
 
+// DetectMediaMIME inspects the leading bytes of an uploaded object and returns the
+// matching canonical image or video MIME type, or "" if the header is unrecognized.
+func DetectMediaMIME(head []byte) string {
+	switch {
+	case ValidateMagicBytes("image/jpeg", head) == nil:
+		return "image/jpeg"
+	case ValidateMagicBytes("image/png", head) == nil:
+		return "image/png"
+	case ValidateMagicBytes("image/gif", head) == nil:
+		return "image/gif"
+	case ValidateMagicBytes("image/webp", head) == nil:
+		return "image/webp"
+	case ValidateMagicBytes("image/tiff", head) == nil:
+		return "image/tiff"
+	case hasISOBMFFBrand(head, []string{"avif", "avis"}):
+		return "image/avif"
+	case hasISOBMFFBrand(head, []string{"heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs"}):
+		return "image/heic"
+	case hasISOBMFFBrand(head, []string{"mif1", "msf1"}):
+		return "image/heif"
+	case hasISOBMFFBrand(head, []string{"3gp4", "3gp5", "3gp6", "3gp7", "3gp8", "3gp9", "3g2a", "3g2b", "3g2c", "3gg6"}):
+		return "video/3gpp"
+	case ValidateMagicBytes("video/mp4", head) == nil:
+		return "video/mp4"
+	case ValidateMagicBytes("video/quicktime", head) == nil:
+		return "video/quicktime"
+	case ValidateMagicBytes("video/webm", head) == nil:
+		return "video/webm"
+	case ValidateMagicBytes("video/x-msvideo", head) == nil:
+		return "video/x-msvideo"
+	default:
+		return ""
+	}
+}
+
 func hasQuickTimeAtom(head []byte) bool {
 	if len(head) < 8 {
 		return false

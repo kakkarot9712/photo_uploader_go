@@ -134,6 +134,30 @@ func TestValidateMagicBytes(t *testing.T) {
 	}
 }
 
+func TestDetectMediaMIME(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"jpeg", []byte{0xFF, 0xD8, 0xFF, 0xE0}, "image/jpeg"},
+		{"png", []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, "image/png"},
+		{"webp", []byte("RIFF\x00\x00\x00\x00WEBP"), "image/webp"},
+		{"gif", []byte("GIF89a\x01\x00"), "image/gif"},
+		{"heic", []byte("\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"), "image/heic"},
+		{"avif", []byte("\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif"), "image/avif"},
+		{"heif_mif1", []byte("\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1"), "image/heif"},
+		{"mp4", []byte("\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2mp41"), "video/mp4"},
+		{"unknown", []byte("not-a-media-file"), ""},
+		{"empty", nil, ""},
+	}
+	for _, tc := range cases {
+		if got := DetectMediaMIME(tc.data); got != tc.want {
+			t.Fatalf("DetectMediaMIME(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestR2StorePresignAndPrefixEnforcement(t *testing.T) {
 	// Ensure no real network calls are made during presign.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

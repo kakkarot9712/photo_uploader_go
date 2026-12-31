@@ -316,3 +316,66 @@ func TestCreateBatchWithFolderPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestUploadAcceptsMislabeledAllowedImageAndRejectsCrossFamily(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	objStore := newMemStorage("galleries/personal/")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := NewService(st, objStore, nil, logger, Config{
+		MaxUploadSizeBytes: 1024,
+		MaxBatchSize:       5,
+		MaxStorageBytes:    4096,
+		PresignedURLTTL:    10 * time.Minute,
+		AllowedMIMETypes:   []string{"image/jpeg", "image/webp", "video/mp4"},
+		UsageCacheTTL:      5 * time.Minute,
+	})
+
+	webpData := []byte("RIFF\x10\x00\x00\x00WEBPVP8 ")
+	mp4Data := []byte("\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2mp41")
+	pngData := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00}
+
+	batch, err := svc.CreateBatch(ctx, []CreateFileRequest{
+		{Filename: "whatsapp.jpg", ContentType: "image/jpeg", Size: int64(len(webpData))},
+		{Filename: "not-a-jpg.jpg", ContentType: "image/jpeg", Size: int64(len(mp4Data))},
+		{Filename: "disallowed-png.jpg", ContentType: "image/jpeg", Size: int64(len(pngData))},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	objStore.mu.Lock()
+	objStore.objects[batch.Files[0].ObjectKey] = memObject{data: webpData, contentType: "image/jpeg", etag: "e1"}
+	objStore.objects[batch.Files[1].ObjectKey] = memObject{data: mp4Data, contentType: "image/jpeg", etag: "e2"}
+	objStore.objects[batch.Files[2].ObjectKey] = memObject{data: pngData, contentType: "image/jpeg", etag: "e3"}
+	objStore.mu.Unlock()
+
+	comp, err := svc.CompleteBatch(ctx, batch.BatchID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if comp.CompletedCount != 1 || comp.FailedCount != 2 {
+		t.Fatalf("expected 1 completed (mislabeled webp) and 2 failed (cross-family mp4, disallowed png), got %+v", comp)
+	}
+	var webpItem ItemStatusView
+	for _, it := range comp.Items {
+		if it.UploadID == batch.Files[0].UploadID {
+			webpItem = it
+		}
+	}
+	if webpItem.Status != store.ItemStatusCompleted {
+		t.Fatalf("expected mislabeled webp-as-jpg to succeed, got %+v", webpItem)
+	}
+	objStore.mu.Lock()
+	_, kept := objStore.objects[batch.Files[0].ObjectKey]
+	remaining := len(objStore.objects)
+	objStore.mu.Unlock()
+	if !kept || remaining != 1 {
+		t.Fatalf("expected only valid webp object kept in storage, kept=%v remaining=%d", kept, remaining)
+	}
+}
