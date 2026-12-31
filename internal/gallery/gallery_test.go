@@ -103,8 +103,11 @@ func TestRcloneClient(t *testing.T) {
 	if err := client.Refresh(ctx, []string{"galleries/personal/2026/12/test.jpg"}); err != nil {
 		t.Fatalf("Refresh failed: %v", err)
 	}
-	if refreshBody["fs"] != "r2:galleries" || refreshBody["dir"] != "2026/12" || refreshBody["recursive"] != "true" {
+	if refreshBody["fs"] != "r2:galleries" || refreshBody["dir"] != "2026/12" {
 		t.Fatalf("unexpected vfs/refresh body: %v", refreshBody)
+	}
+	if _, hasRecursive := refreshBody["recursive"]; hasRecursive {
+		t.Fatalf("expected targeted vfs/refresh to omit recursive, got %v", refreshBody)
 	}
 	if err := client.ConfirmPathState(ctx, "galleries/personal/2026/12/test.jpg", true); err != nil {
 		t.Fatalf("ConfirmPathState exists failed: %v", err)
@@ -427,8 +430,12 @@ func TestImmichClient(t *testing.T) {
 type fakeRclone struct {
 	mu           sync.Mutex
 	availableErr error
+	refreshErr   error
+	forgetErr    error
 	confirmErr   error
 	forgetCalls  atomic.Int32
+	refreshCalls atomic.Int32
+	lastRefresh  []string
 }
 
 func (f *fakeRclone) setAvailableErr(err error) {
@@ -444,9 +451,17 @@ func (f *fakeRclone) CheckAvailable(context.Context) error {
 }
 func (f *fakeRclone) Forget(context.Context, []string) error {
 	f.forgetCalls.Add(1)
-	return nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.forgetErr
 }
-func (f *fakeRclone) Refresh(context.Context, []string) error { return nil }
+func (f *fakeRclone) Refresh(_ context.Context, keys []string) error {
+	f.refreshCalls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastRefresh = append([]string(nil), keys...)
+	return f.refreshErr
+}
 func (f *fakeRclone) ConfirmPathState(context.Context, string, bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1123,6 +1138,247 @@ func TestAlbumSyncWaitsWhileLibraryScanRunning(t *testing.T) {
 	defer mu.Unlock()
 	if len(addedAssets) != 1 || addedAssets[0] != "id-slow-scan.jpg" {
 		t.Fatalf("expected asset added after active scan completed, got %v (jobsChecks=%d)", addedAssets, jobsChecks)
+	}
+}
+
+func TestRcloneRefreshTargetedDirsAndRecovery(t *testing.T) {
+	t.Run("multiple targeted dirs use dir and dir2 without recursive", func(t *testing.T) {
+		var bodies []map[string]any
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/vfs/refresh" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			bodies = append(bodies, body)
+			_, _ = w.Write([]byte(`{"result":{"Trips/Goa":"OK","personal/2026/12":"OK"}}`))
+		}))
+		defer ts.Close()
+
+		client := NewRcloneClient(RcloneConfig{
+			BaseURL:  ts.URL,
+			VFSName:  "r2:galleries",
+			R2Prefix: "galleries/",
+		})
+		keys := []string{
+			"galleries/personal/2026/12/a.jpg",
+			"galleries/personal/2026/12/b.jpg",
+			"galleries/Trips/Goa/c.jpg",
+		}
+		if err := client.Refresh(context.Background(), keys); err != nil {
+			t.Fatalf("Refresh failed: %v", err)
+		}
+		if len(bodies) != 1 {
+			t.Fatalf("expected 1 vfs/refresh call, got %d: %v", len(bodies), bodies)
+		}
+		got := bodies[0]
+		if got["fs"] != "r2:galleries" || got["dir"] != "Trips/Goa" || got["dir2"] != "personal/2026/12" {
+			t.Fatalf("unexpected vfs/refresh payload: %v", got)
+		}
+		if _, hasDir1 := got["dir1"]; hasDir1 {
+			t.Fatalf("must not emit dir1 key: %v", got)
+		}
+		if _, hasRecursive := got["recursive"]; hasRecursive {
+			t.Fatalf("expected recursive omitted for targeted dirs, got %v", got)
+		}
+	})
+
+	t.Run("empty objectKeys performs full recursive refresh", func(t *testing.T) {
+		var body map[string]any
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, _ = w.Write([]byte(`{"result":{"":"OK"}}`))
+		}))
+		defer ts.Close()
+
+		client := NewRcloneClient(RcloneConfig{
+			BaseURL:  ts.URL,
+			VFSName:  "r2:galleries",
+			R2Prefix: "galleries/",
+		})
+		if err := client.Refresh(context.Background(), nil); err != nil {
+			t.Fatalf("Refresh(nil) failed: %v", err)
+		}
+		if body["fs"] != "r2:galleries" || body["recursive"] != "true" {
+			t.Fatalf("unexpected full vfs/refresh payload: %v", body)
+		}
+		if _, hasDir := body["dir"]; hasDir {
+			t.Fatalf("expected no dir key on full refresh, got %v", body)
+		}
+	})
+
+	t.Run("missing new sibling dirs recover via shared cached ancestor non-recursively", func(t *testing.T) {
+		cached := map[string]bool{
+			"":         true,
+			"personal": true,
+		}
+		var calls []map[string]any
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			calls = append(calls, body)
+
+			if _, hasRec := body["recursive"]; hasRec {
+				t.Errorf("ancestor recovery must not use recursive=true: %v", body)
+			}
+
+			result := make(map[string]string)
+			for k, v := range body {
+				if !strings.HasPrefix(k, "dir") {
+					continue
+				}
+				d, _ := v.(string)
+				if !cached[d] {
+					result[d] = "file does not exist"
+					continue
+				}
+				result[d] = "OK"
+				switch d {
+				case "personal":
+					cached["personal/2027"] = true
+				case "personal/2027":
+					cached["personal/2027/01"] = true
+					cached["personal/2027/02"] = true
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": result})
+		}))
+		defer ts.Close()
+
+		client := NewRcloneClient(RcloneConfig{
+			BaseURL:  ts.URL,
+			VFSName:  "r2:galleries",
+			R2Prefix: "galleries/",
+		})
+		keys := []string{
+			"galleries/personal/2027/01/a.jpg",
+			"galleries/personal/2027/02/b.jpg",
+		}
+		if err := client.Refresh(context.Background(), keys); err != nil {
+			t.Fatalf("Refresh failed: %v", err)
+		}
+
+		// Verify personal was refreshed only once across both sibling dirs.
+		var personalCount int
+		for _, c := range calls {
+			if c["dir"] == "personal" && len(c) == 2 {
+				personalCount++
+			}
+		}
+		if personalCount != 1 {
+			t.Fatalf("expected shared ancestor personal refreshed once, got %d calls: %v", personalCount, calls)
+		}
+	})
+
+	t.Run("deleted empty prefix succeeds after refreshing parent", func(t *testing.T) {
+		cached := map[string]bool{
+			"":      true,
+			"Trips": true,
+		}
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			d, _ := body["dir"].(string)
+			status := "file does not exist"
+			if cached[d] {
+				status = "OK"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": map[string]string{d: status},
+			})
+		}))
+		defer ts.Close()
+
+		client := NewRcloneClient(RcloneConfig{
+			BaseURL:  ts.URL,
+			VFSName:  "r2:galleries",
+			R2Prefix: "galleries/",
+		})
+		if err := client.Refresh(context.Background(), []string{"galleries/Trips/Goa/last.jpg"}); err != nil {
+			t.Fatalf("expected nil error for deleted empty prefix, got %v", err)
+		}
+	})
+
+	t.Run("non-not-found refresh error fails fast", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"result":{"personal/2026/12":"permission denied"}}`))
+		}))
+		defer ts.Close()
+
+		client := NewRcloneClient(RcloneConfig{
+			BaseURL:  ts.URL,
+			VFSName:  "r2:galleries",
+			R2Prefix: "galleries/",
+		})
+		err := client.Refresh(context.Background(), []string{"galleries/personal/2026/12/a.jpg"})
+		if err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Fatalf("expected permission denied error, got %v", err)
+		}
+	})
+}
+
+func TestWorkerUsesTargetedRefreshAndFallsBackToForget(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rc := &fakeRclone{}
+	im := &fakeImmich{}
+
+	w := NewWorker(st, rc, im, logger, 0)
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		w.Stop(stopCtx)
+	}()
+
+	// Happy path: Refresh called, Forget NOT called.
+	if err := w.RequestSync(ctx, "upload", []string{"galleries/personal/2026/12/a.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return im.scanCalls.Load() == 1 && !w.Status().Pending
+	})
+	if rc.refreshCalls.Load() != 1 || rc.forgetCalls.Load() != 0 {
+		t.Fatalf("expected 1 refresh and 0 forget calls, got refresh=%d forget=%d", rc.refreshCalls.Load(), rc.forgetCalls.Load())
+	}
+
+	// Fallback path: Refresh fails -> Forget called and scan still proceeds.
+	rc.mu.Lock()
+	rc.refreshErr = errors.New("refresh failed")
+	rc.mu.Unlock()
+	if err := w.RequestSync(ctx, "upload", []string{"galleries/personal/2026/12/b.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return im.scanCalls.Load() == 2 && !w.Status().Pending
+	})
+	if rc.forgetCalls.Load() != 1 {
+		t.Fatalf("expected fallback forget call when refresh fails, got %d", rc.forgetCalls.Load())
+	}
+
+	// Both Refresh and Forget fail -> sync fails and schedules retry (no Immich scan).
+	rc.mu.Lock()
+	rc.forgetErr = errors.New("forget failed")
+	rc.mu.Unlock()
+	if err := w.RequestSync(ctx, "upload", []string{"galleries/personal/2026/12/c.jpg"}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		return w.Status().ConsecutiveFailures >= 1
+	})
+	if im.scanCalls.Load() != 2 {
+		t.Fatalf("expected no immich scan when both refresh and forget fail, got %d", im.scanCalls.Load())
 	}
 }
 

@@ -405,31 +405,33 @@ func (w *Worker) executeSync(ctx context.Context, reason string, paths []string)
 		slog.Duration("duration", w.now().Sub(stageStart)),
 	)
 
+	// Refresh only the affected directories (non-recursively) instead of wiping
+	// the entire VFS directory cache with vfs/forget. Fall back to vfs/forget
+	// only if vfs/refresh fails.
 	stageStart = w.now()
-	if err := w.rclone.Forget(ctx, paths); err != nil {
-		w.logger.Warn("gallery sync stage failed",
-			slog.String("stage", "rclone_vfs_forget"),
+	if err := w.rclone.Refresh(ctx, paths); err != nil {
+		w.logger.Warn("gallery sync stage failed: vfs/refresh failed; falling back to vfs/forget",
+			slog.String("stage", "rclone_vfs_refresh"),
 			slog.String("reason", reason),
+			slog.Int("affected_paths", len(paths)),
 			slog.Duration("duration", w.now().Sub(stageStart)),
 			slog.String("error", err.Error()),
 		)
-		return err
-	}
-	w.logger.Info("gallery sync stage passed",
-		slog.String("stage", "rclone_vfs_forget"),
-		slog.String("reason", reason),
-		slog.Int("affected_paths", len(paths)),
-		slog.Duration("duration", w.now().Sub(stageStart)),
-	)
-
-	// Best-effort refresh so newly uploaded files appear promptly in the mount.
-	stageStart = w.now()
-	if err := w.rclone.Refresh(ctx, paths); err != nil {
-		w.logger.Warn("gallery sync stage warning: vfs/refresh failed after forget",
-			slog.String("stage", "rclone_vfs_refresh"),
+		forgetStart := w.now()
+		if forgetErr := w.rclone.Forget(ctx, paths); forgetErr != nil {
+			w.logger.Warn("gallery sync stage failed",
+				slog.String("stage", "rclone_vfs_forget"),
+				slog.String("reason", reason),
+				slog.Duration("duration", w.now().Sub(forgetStart)),
+				slog.String("error", forgetErr.Error()),
+			)
+			return err
+		}
+		w.logger.Info("gallery sync stage passed (fallback)",
+			slog.String("stage", "rclone_vfs_forget"),
 			slog.String("reason", reason),
-			slog.Duration("duration", w.now().Sub(stageStart)),
-			slog.String("error", err.Error()),
+			slog.Int("affected_paths", len(paths)),
+			slog.Duration("duration", w.now().Sub(forgetStart)),
 		)
 	} else {
 		w.logger.Info("gallery sync stage passed",

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -257,14 +258,7 @@ func (c *RcloneClient) Forget(ctx context.Context, objectKeys []string) error {
 	}
 	payload := map[string]any{"fs": vfsName}
 	if len(objectKeys) > 0 {
-		dirs := uniqueDirs(objectKeys, c.r2Prefix)
-		for i, d := range dirs {
-			key := "dir"
-			if i > 0 {
-				key = fmt.Sprintf("dir%d", i)
-			}
-			payload[key] = d
-		}
+		setDirParams(payload, uniqueDirs(objectKeys, c.r2Prefix))
 	}
 	if _, err := c.post(ctx, "/vfs/forget", payload); err != nil {
 		return fmt.Errorf("rclone vfs/forget for %q: %w", vfsName, err)
@@ -273,30 +267,167 @@ func (c *RcloneClient) Forget(ctx context.Context, objectKeys []string) error {
 }
 
 // Refresh asks rclone to refresh the VFS directory cache for the affected directories
-// using the explicit VFS identifier.
+// using the explicit VFS identifier. When objectKeys is non-empty, only those exact
+// directories are refreshed (non-recursively); newly created or removed directories
+// missing from the VFS cache are resolved via their nearest cached ancestor.
+// When objectKeys is empty (e.g. a manual full scan), the full VFS is refreshed recursively.
 func (c *RcloneClient) Refresh(ctx context.Context, objectKeys []string) error {
 	vfsName, err := c.resolveVFSForOperation(ctx)
 	if err != nil {
 		return err
 	}
-	payload := map[string]any{
-		"fs":        vfsName,
-		"recursive": "true",
+
+	if len(objectKeys) == 0 {
+		results, err := c.postRefresh(ctx, vfsName, nil, true)
+		if err != nil {
+			return err
+		}
+		if status, ok := lookupRefreshResult(results, ""); ok && !strings.EqualFold(status, "OK") {
+			return fmt.Errorf("rclone vfs/refresh for %q root: %s", vfsName, status)
+		}
+		c.logger.Debug("rclone full vfs/refresh completed", slog.String("vfs", vfsName))
+		return nil
 	}
-	if len(objectKeys) > 0 {
-		dirs := uniqueDirs(objectKeys, c.r2Prefix)
-		for i, d := range dirs {
-			key := "dir"
-			if i > 0 {
-				key = fmt.Sprintf("dir%d", i)
-			}
-			payload[key] = d
+
+	dirs := uniqueDirs(objectKeys, c.r2Prefix)
+	results, err := c.postRefresh(ctx, vfsName, dirs, false)
+	if err != nil {
+		return err
+	}
+
+	refreshedOK := make(map[string]bool, len(dirs))
+	var missingDirs []string
+	for _, d := range dirs {
+		status, ok := lookupRefreshResult(results, d)
+		if !ok || strings.EqualFold(status, "OK") {
+			refreshedOK[d] = true
+			continue
+		}
+		if d == "" {
+			return fmt.Errorf("rclone vfs/refresh for %q root: %s", vfsName, status)
+		}
+		if !isNotFoundRefreshStatus(status) {
+			return fmt.Errorf("rclone vfs/refresh for %q dir %q: %s", vfsName, d, status)
+		}
+		missingDirs = append(missingDirs, d)
+	}
+
+	for _, d := range missingDirs {
+		if err := c.refreshMissingDirViaAncestor(ctx, vfsName, d, refreshedOK); err != nil {
+			return err
 		}
 	}
-	if _, err := c.post(ctx, "/vfs/refresh", payload); err != nil {
-		return fmt.Errorf("rclone vfs/refresh for %q: %w", vfsName, err)
-	}
+
+	c.logger.Debug("rclone targeted vfs/refresh completed",
+		slog.String("vfs", vfsName),
+		slog.Int("dir_count", len(dirs)),
+		slog.Int("ancestor_recoveries", len(missingDirs)),
+	)
 	return nil
+}
+
+func (c *RcloneClient) postRefresh(ctx context.Context, vfsName string, dirs []string, recursive bool) (map[string]string, error) {
+	payload := map[string]any{
+		"fs": vfsName,
+	}
+	if recursive {
+		payload["recursive"] = "true"
+	}
+	if len(dirs) > 0 {
+		setDirParams(payload, dirs)
+	}
+	respBody, err := c.post(ctx, "/vfs/refresh", payload)
+	if err != nil {
+		return nil, fmt.Errorf("rclone vfs/refresh for %q: %w", vfsName, err)
+	}
+	var resp struct {
+		Result map[string]string `json:"result"`
+	}
+	if len(bytes.TrimSpace(respBody)) > 0 {
+		if err := json.Unmarshal(respBody, &resp); err != nil {
+			return nil, fmt.Errorf("decode rclone vfs/refresh response for %q: %w", vfsName, err)
+		}
+	}
+	return resp.Result, nil
+}
+
+func (c *RcloneClient) refreshMissingDirViaAncestor(ctx context.Context, vfsName, targetDir string, refreshedOK map[string]bool) error {
+	var ancestors []string
+	cur := parentDir(targetDir)
+	for {
+		ancestors = append(ancestors, cur)
+		if cur == "" {
+			break
+		}
+		cur = parentDir(cur)
+	}
+
+	foundIdx := -1
+	for i, anc := range ancestors {
+		if refreshedOK[anc] {
+			foundIdx = i
+			break
+		}
+		results, err := c.postRefresh(ctx, vfsName, []string{anc}, false)
+		if err != nil {
+			return err
+		}
+		status, ok := lookupRefreshResult(results, anc)
+		if !ok || strings.EqualFold(status, "OK") {
+			refreshedOK[anc] = true
+			foundIdx = i
+			break
+		}
+		if anc == "" {
+			return fmt.Errorf("rclone vfs/refresh for %q root while recovering %q: %s", vfsName, targetDir, status)
+		}
+		if !isNotFoundRefreshStatus(status) {
+			return fmt.Errorf("rclone vfs/refresh for %q dir %q: %s", vfsName, anc, status)
+		}
+	}
+	if foundIdx < 0 {
+		return fmt.Errorf("rclone vfs/refresh for %q could not locate cached ancestor for %q", vfsName, targetDir)
+	}
+
+	for i := foundIdx - 1; i >= 0; i-- {
+		child := ancestors[i]
+		results, err := c.postRefresh(ctx, vfsName, []string{child}, false)
+		if err != nil {
+			return err
+		}
+		status, ok := lookupRefreshResult(results, child)
+		if !ok || strings.EqualFold(status, "OK") {
+			refreshedOK[child] = true
+			continue
+		}
+		if isNotFoundRefreshStatus(status) {
+			c.logger.Debug("rclone vfs/refresh path absent after ancestor refresh",
+				slog.String("vfs", vfsName),
+				slog.String("dir", child),
+				slog.String("target_dir", targetDir),
+			)
+			return nil
+		}
+		return fmt.Errorf("rclone vfs/refresh for %q dir %q: %s", vfsName, child, status)
+	}
+
+	results, err := c.postRefresh(ctx, vfsName, []string{targetDir}, false)
+	if err != nil {
+		return err
+	}
+	status, ok := lookupRefreshResult(results, targetDir)
+	if !ok || strings.EqualFold(status, "OK") {
+		refreshedOK[targetDir] = true
+		return nil
+	}
+	if isNotFoundRefreshStatus(status) {
+		c.logger.Debug("rclone vfs/refresh target absent after ancestor refresh",
+			slog.String("vfs", vfsName),
+			slog.String("dir", targetDir),
+		)
+		return nil
+	}
+	return fmt.Errorf("rclone vfs/refresh for %q dir %q: %s", vfsName, targetDir, status)
 }
 
 // ConfirmPathState checks on disk (when RCLONE_MOUNT_PATH is configured) whether an object key
@@ -501,14 +632,73 @@ func (c *RcloneClient) post(ctx context.Context, endpoint string, payload map[st
 	return respBody, nil
 }
 
+func setDirParams(payload map[string]any, dirs []string) {
+	for i, d := range dirs {
+		key := "dir"
+		if i > 0 {
+			key = fmt.Sprintf("dir%d", i+1)
+		}
+		payload[key] = d
+	}
+}
+
+func lookupRefreshResult(results map[string]string, dir string) (string, bool) {
+	if len(results) == 0 {
+		return "", false
+	}
+	if status, ok := results[dir]; ok {
+		return status, true
+	}
+	trimmed := strings.Trim(dir, "/")
+	if trimmed != dir {
+		if status, ok := results[trimmed]; ok {
+			return status, true
+		}
+	}
+	if trimmed != "" {
+		if status, ok := results[trimmed+"/"]; ok {
+			return status, true
+		}
+	}
+	return "", false
+}
+
+func isNotFoundRefreshStatus(status string) bool {
+	lower := strings.ToLower(strings.TrimSpace(status))
+	return strings.Contains(lower, "does not exist") ||
+		strings.Contains(lower, "not found") ||
+		strings.Contains(lower, "no such file")
+}
+
+func parentDir(dir string) string {
+	cleaned := strings.Trim(dir, "/")
+	if cleaned == "" {
+		return ""
+	}
+	p := path.Dir(cleaned)
+	if p == "." || p == "/" {
+		return ""
+	}
+	return strings.Trim(p, "/")
+}
+
 func uniqueDirs(objectKeys []string, prefix string) []string {
+	cleanPrefix := strings.TrimLeft(prefix, "/")
+	if cleanPrefix != "" && !strings.HasSuffix(cleanPrefix, "/") {
+		cleanPrefix += "/"
+	}
 	seen := make(map[string]struct{}, len(objectKeys))
 	var out []string
 	for _, k := range objectKeys {
-		rel := strings.TrimPrefix(k, prefix)
+		rel := strings.TrimLeft(k, "/")
+		if cleanPrefix != "" {
+			rel = strings.TrimPrefix(rel, cleanPrefix)
+		}
 		dir := path.Dir(rel)
 		if dir == "." || dir == "/" {
 			dir = ""
+		} else {
+			dir = strings.Trim(dir, "/")
 		}
 		if _, exists := seen[dir]; exists {
 			continue
@@ -516,5 +706,6 @@ func uniqueDirs(objectKeys []string, prefix string) []string {
 		seen[dir] = struct{}{}
 		out = append(out, dir)
 	}
+	sort.Strings(out)
 	return out
 }
