@@ -386,4 +386,25 @@ class PhotoVaultApiClientTest {
         assertEquals("Bearer sess-secret-123", recorded.getHeader("Authorization"))
         assertEquals("csrf-secret-456", recorded.getHeader("X-CSRF-Token"))
     }
+
+    @Test
+    fun flushStaging_sendsCsrfAndParsesResult() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"ok":true,"removedFiles":4,"freedBytes":16777216,"tempFilesRemoved":1,"skippedUnverifiedCount":2,"failedCount":0}"""),
+        )
+        val res = client.flushStaging()
+        assertTrue(res.ok)
+        assertEquals(4, res.removedFiles)
+        assertEquals(16777216L, res.freedBytes)
+        assertEquals(1, res.tempFilesRemoved)
+        assertEquals(2, res.skippedUnverifiedCount)
+
+        val recorded = server.takeRequest()
+        assertEquals("POST", recorded.method)
+        assertEquals("/api/v1/storage/staging/flush", recorded.path)
+        assertEquals("Bearer sess-secret-123", recorded.getHeader("Authorization"))
+        assertEquals("csrf-secret-456", recorded.getHeader("X-CSRF-Token"))
+    }
 }

@@ -21,6 +21,7 @@ import dev.photovault.app.core.model.OkResponse
 import dev.photovault.app.core.model.PhotoView
 import dev.photovault.app.core.model.RefreshBatchResponse
 import dev.photovault.app.core.model.SessionResponse
+import dev.photovault.app.core.model.StagingFlushResponse
 import dev.photovault.app.core.model.StagingStatusResponse
 import dev.photovault.app.core.model.UploadIdsRequest
 import dev.photovault.app.core.model.UploadPolicy
@@ -270,6 +271,9 @@ class PhotoVaultApiClient(
 
     suspend fun getStagingStatus(): StagingStatusResponse =
         request("GET", "/api/v1/storage/staging", StagingStatusResponse.serializer())
+
+    suspend fun flushStaging(): StagingFlushResponse =
+        request("POST", "/api/v1/storage/staging/flush", StagingFlushResponse.serializer())
 
     suspend fun flushMemory(clearRcloneCache: Boolean = false): MemoryFlushResponse =
         request(

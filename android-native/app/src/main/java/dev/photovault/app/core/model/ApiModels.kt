@@ -286,6 +286,17 @@ data class MemoryFlushResponse(
 )
 
 @Serializable
+data class StagingFlushResponse(
+    val ok: Boolean = false,
+    val removedFiles: Int = 0,
+    val freedBytes: Long = 0L,
+    val tempFilesRemoved: Int = 0,
+    val skippedUnverifiedCount: Int = 0,
+    val failedCount: Int = 0,
+    val status: StagingStatusResponse? = null,
+)
+
+@Serializable
 data class GalleryStatusSnapshot(
     val pending: Boolean = false,
     val syncInProgress: Boolean = false,

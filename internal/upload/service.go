@@ -72,6 +72,17 @@ type RcloneCacheFlusher interface {
 	Forget(ctx context.Context, objectKeys []string) error
 }
 
+// StagingFlushResponse is returned by POST /api/v1/storage/staging/flush.
+type StagingFlushResponse struct {
+	OK                     bool                   `json:"ok"`
+	RemovedFiles           int                    `json:"removedFiles"`
+	FreedBytes             int64                  `json:"freedBytes"`
+	TempFilesRemoved       int                    `json:"tempFilesRemoved"`
+	SkippedUnverifiedCount int                    `json:"skippedUnverifiedCount"`
+	FailedCount            int                    `json:"failedCount"`
+	Status                 *StagingStatusResponse `json:"status,omitempty"`
+}
+
 // MemoryFlushResponse is returned by POST /api/v1/storage/memory/flush.
 type MemoryFlushResponse struct {
 	OK                 bool               `json:"ok"`
@@ -319,6 +330,28 @@ func (s *Service) FlushMemory(ctx context.Context, clearRcloneCache bool) Memory
 		slog.Bool("rclone_cache_cleared", resp.RcloneCacheCleared),
 	)
 	return resp
+}
+
+// FlushStaging removes inactive temp files and R2-verified local staged copies,
+// keeping any unverified or in-flight photos safely on disk.
+func (s *Service) FlushStaging(ctx context.Context) (*StagingFlushResponse, error) {
+	if s.stagingMgr == nil || s.pipeline == nil {
+		return nil, &ValidationError{Message: "local staging is not enabled"}
+	}
+	res, err := s.pipeline.FlushSafeStaging(ctx)
+	if err != nil {
+		return nil, err
+	}
+	status, _ := s.GetStagingStats(ctx)
+	return &StagingFlushResponse{
+		OK:                     res.FailedCount == 0,
+		RemovedFiles:           res.RemovedFiles,
+		FreedBytes:             res.FreedBytes,
+		TempFilesRemoved:       res.TempFilesRemoved,
+		SkippedUnverifiedCount: res.SkippedUnverifiedCount,
+		FailedCount:            res.FailedCount,
+		Status:                 status,
+	}, nil
 }
 
 // SampleMemoryStats captures a memory stats point into the ring buffer.

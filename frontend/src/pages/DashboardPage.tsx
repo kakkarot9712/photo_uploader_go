@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
@@ -12,6 +13,7 @@ import {
 import { api } from '../api/endpoints';
 import { Button } from '../components/Button';
 import { Card } from '../components/Card';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { LoadingState } from '../components/LoadingState';
 import { StatusBadge } from '../components/StatusBadge';
@@ -75,6 +77,7 @@ export function DashboardPage() {
   const queryClient = useQueryClient();
   const { showToast } = useToast();
   const { resolveImmichUrl } = useSettings();
+  const [confirmFlushStaging, setConfirmFlushStaging] = useState(false);
 
   const usageQuery = useQuery({
     queryKey: ['storage-usage'],
@@ -149,6 +152,35 @@ export function DashboardPage() {
     },
     onError: (err) => {
       showToast(err instanceof Error ? err.message : 'Failed to flush memory.', 'error');
+    },
+  });
+
+  const flushStaging = useMutation({
+    mutationFn: api.flushStaging,
+    onSuccess: (data) => {
+      if (data.status) {
+        queryClient.setQueryData(['staging-status'], data.status);
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ['staging-status'] });
+      }
+      const parts = [
+        `Removed ${data.removedFiles} verified file${data.removedFiles === 1 ? '' : 's'} (${formatBytes(data.freedBytes)})`,
+      ];
+      if (data.tempFilesRemoved > 0) {
+        parts.push(`${data.tempFilesRemoved} temp file${data.tempFilesRemoved === 1 ? '' : 's'}`);
+      }
+      if (data.skippedUnverifiedCount > 0) {
+        parts.push(`kept ${data.skippedUnverifiedCount} unverified`);
+      }
+      if (data.failedCount > 0) {
+        parts.push(`${data.failedCount} failed`);
+      }
+      showToast(parts.join(' • '), data.failedCount > 0 ? 'warning' : 'success');
+      setConfirmFlushStaging(false);
+    },
+    onError: (err) => {
+      showToast(err instanceof Error ? err.message : 'Failed to flush local staging.', 'error');
+      setConfirmFlushStaging(false);
     },
   });
 
@@ -421,9 +453,30 @@ export function DashboardPage() {
                 )}
               </div>
             </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={flushStaging.isPending}
+              onClick={() => setConfirmFlushStaging(true)}
+            >
+              Flush staging
+            </Button>
           </div>
         </Card>
       )}
+
+      <ConfirmDialog
+        open={confirmFlushStaging}
+        destructive={false}
+        busy={flushStaging.isPending}
+        title="Flush local staging?"
+        description="Removes inactive temp files and local staged copies that pass live R2 verification. Photos not yet verified in R2 stay safely on disk. If Immich is still generating thumbnails for a flushed file, it will read from R2 instead."
+        confirmLabel="Flush verified files"
+        onCancel={() => {
+          if (!flushStaging.isPending) setConfirmFlushStaging(false);
+        }}
+        onConfirm={() => flushStaging.mutate()}
+      />
       {stagingQuery.data?.memory && (
         <Card className="p-5">
           {(() => {

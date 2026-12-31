@@ -1,6 +1,7 @@
 package dev.photovault.app.data
 
 import dev.photovault.app.core.model.MemoryFlushResponse
+import dev.photovault.app.core.model.StagingFlushResponse
 import dev.photovault.app.core.model.StagingStatusResponse
 import dev.photovault.app.core.model.UsageReport
 import dev.photovault.app.core.network.PhotoVaultApiClient
@@ -30,6 +31,14 @@ class StorageRepository(
             val current = _staging.value
             if (current != null && resp.memory != null) {
                 _staging.value = current.copy(memory = resp.memory)
+            }
+        }
+    }
+
+    suspend fun flushStaging(): Result<StagingFlushResponse> = runCatching {
+        apiClient.flushStaging().also { resp ->
+            if (resp.status != null) {
+                _staging.value = resp.status
             }
         }
     }

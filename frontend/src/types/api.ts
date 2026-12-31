@@ -181,6 +181,16 @@ export interface MemoryFlushResponse {
   memory?: MemorySnapshot;
 }
 
+export interface StagingFlushResponse {
+  ok: boolean;
+  removedFiles: number;
+  freedBytes: number;
+  tempFilesRemoved: number;
+  skippedUnverifiedCount: number;
+  failedCount: number;
+  status?: StagingStatusResponse;
+}
+
 export type BatchStatus = 'pending' | 'partial' | 'completed' | 'failed' | 'deleted';
 
 export interface BatchStatusView {

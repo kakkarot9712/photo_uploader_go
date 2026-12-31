@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 
@@ -42,6 +43,22 @@ func (h *StorageHandler) FlushMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := h.uploadSvc.FlushMemory(r.Context(), req.ClearRcloneCache)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// FlushStaging handles POST /api/v1/storage/staging/flush.
+func (h *StorageHandler) FlushStaging(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.uploadSvc.FlushStaging(r.Context())
+	if err != nil {
+		var valErr *upload.ValidationError
+		if errors.As(err, &valErr) {
+			writeError(w, http.StatusBadRequest, "staging_disabled", valErr.Message)
+			return
+		}
+		h.logger.Error("staging flush failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to flush local staging")
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 

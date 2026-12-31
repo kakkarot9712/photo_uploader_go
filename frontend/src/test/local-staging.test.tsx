@@ -460,5 +460,6 @@ describe('local-first staging upload mode', () => {
     expect(screen.getByRole('img', { name: 'mergerfs RSS trend' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Flush memory' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Flush + rclone cache' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Flush staging' })).toBeInTheDocument();
   });
 });

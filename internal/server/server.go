@@ -63,6 +63,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	// Storage management
 	mux.Handle("GET /api/v1/storage/usage", requireAuth(http.HandlerFunc(deps.Storage.Usage)))
 	mux.Handle("GET /api/v1/storage/staging", requireAuth(http.HandlerFunc(deps.Storage.Staging)))
+	mux.Handle("POST /api/v1/storage/staging/flush", requireAuth(http.HandlerFunc(deps.Storage.FlushStaging)))
 	mux.Handle("POST /api/v1/storage/memory/flush", requireAuth(http.HandlerFunc(deps.Storage.FlushMemory)))
 
 	// Gallery synchronization

@@ -18,6 +18,7 @@ import type {
   PhotoView,
   RefreshBatchResponse,
   SessionResponse,
+  StagingFlushResponse,
   StagingStatusResponse,
   UsageReport,
 } from '../types/api';
@@ -112,6 +113,10 @@ export const api = {
     apiRequest<UsageReport>(`/api/v1/storage/usage${refresh ? '?refresh=true' : ''}`),
   getStagingStatus: () =>
     apiRequest<StagingStatusResponse>('/api/v1/storage/staging'),
+  flushStaging: () =>
+    apiRequest<StagingFlushResponse>('/api/v1/storage/staging/flush', {
+      method: 'POST',
+    }),
   flushMemory: (clearRcloneCache = false) =>
     apiRequest<MemoryFlushResponse>('/api/v1/storage/memory/flush', {
       method: 'POST',

@@ -223,6 +223,119 @@ func (p *LocalPipeline) loop(ctx context.Context) {
 	}
 }
 
+// StagingFlushResult summarizes an explicit operator flush of verified local staging files.
+type StagingFlushResult struct {
+	RemovedFiles           int   `json:"removedFiles"`
+	FreedBytes             int64 `json:"freedBytes"`
+	TempFilesRemoved       int   `json:"tempFilesRemoved"`
+	SkippedUnverifiedCount int   `json:"skippedUnverifiedCount"`
+	FailedCount            int   `json:"failedCount"`
+}
+
+// FlushSafeStaging removes inactive temp files and deletes ONLY local staged copies
+// whose R2 object passes live HeadObject + size/type/checksum verification.
+// Unverified or in-flight files are strictly retained to prevent data loss.
+func (p *LocalPipeline) FlushSafeStaging(ctx context.Context) (StagingFlushResult, error) {
+	var res StagingFlushResult
+	if p.stagingMgr == nil {
+		return res, errors.New("local staging is not enabled")
+	}
+
+	// Remove inactive stale temp files (activeTemps are always skipped by CleanupOrphanedTempFiles).
+	if removed, err := p.stagingMgr.CleanupOrphanedTempFiles(time.Minute); err != nil {
+		p.logger.Warn("orphan temp file cleanup failed during staging flush", slog.String("error", err.Error()))
+	} else {
+		res.TempFilesRemoved = removed
+	}
+
+	// Include items even if next_attempt_at is in the future (e.g. cleanup grace period or retained retry).
+	now := p.now()
+	items, err := p.store.ListItemsByLifecycleStates(ctx, activeLifecycleStates, now.Add(365*24*time.Hour), 1000)
+	if err != nil {
+		return res, fmt.Errorf("list staged items for flush: %w", err)
+	}
+
+	for _, item := range items {
+		if ctx.Err() != nil {
+			break
+		}
+		if !p.tryClaim(item.ID) {
+			res.SkippedUnverifiedCount++
+			continue
+		}
+		func(it store.UploadItem) {
+			defer p.release(it.ID)
+
+			// Never remove files that haven't been verified in R2.
+			if it.R2VerifiedAt == nil {
+				res.SkippedUnverifiedCount++
+				return
+			}
+			info, err := p.objectStore.HeadObject(ctx, it.ObjectKey)
+			if err != nil {
+				res.SkippedUnverifiedCount++
+				return
+			}
+			if vErr := p.verifyR2Metadata(it, info); vErr != nil {
+				res.SkippedUnverifiedCount++
+				return
+			}
+
+			localFI, _, statErr := p.stagingMgr.VerifyStagedFile(p.objectStore.Prefix(), it.ObjectKey, it.DeclaredSize)
+			if errors.Is(statErr, os.ErrNotExist) {
+				// Already absent locally; reconcile DB state cleanly since R2 is verified.
+				now := p.now()
+				it.CleanedUpAt = &now
+				it.LocalCleanupStatus = store.CleanupStatusCompleted
+				it.LifecycleState = store.LifecycleCompleted
+				it.LastErrorDetail = ""
+				it.NextAttemptAt = nil
+				it.UpdatedAt = now
+				_ = p.store.UpdateUploadItemLifecycle(ctx, it)
+				return
+			}
+			if statErr != nil {
+				res.FailedCount++
+				return
+			}
+
+			if err := p.stagingMgr.RemoveStagedFile(p.objectStore.Prefix(), it.ObjectKey); err != nil {
+				res.FailedCount++
+				p.logger.Warn("failed to remove verified local staged file during flush",
+					slog.String("upload_id", it.ID),
+					slog.String("error", err.Error()),
+				)
+				return
+			}
+
+			now := p.now()
+			it.CleanedUpAt = &now
+			it.LocalCleanupStatus = store.CleanupStatusCompleted
+			it.LifecycleState = store.LifecycleCompleted
+			it.LastErrorDetail = ""
+			it.NextAttemptAt = nil
+			it.UpdatedAt = now
+			if err := p.store.UpdateUploadItemLifecycle(ctx, it); err != nil {
+				res.FailedCount++
+				return
+			}
+			res.RemovedFiles++
+			if localFI != nil {
+				res.FreedBytes += localFI.Size()
+			}
+		}(item)
+	}
+
+	p.logger.Info("flushed verified local staging files",
+		slog.Int("removed_files", res.RemovedFiles),
+		slog.Int64("freed_bytes", res.FreedBytes),
+		slog.Int("temp_files_removed", res.TempFilesRemoved),
+		slog.Int("skipped_unverified", res.SkippedUnverifiedCount),
+		slog.Int("failed_count", res.FailedCount),
+	)
+	return res, nil
+}
+
 // RunOnce processes one bounded batch of ready lifecycle items and performs
 // periodic orphan temp file cleanup. Exposed for deterministic testing.
 func (p *LocalPipeline) RunOnce(ctx context.Context) {

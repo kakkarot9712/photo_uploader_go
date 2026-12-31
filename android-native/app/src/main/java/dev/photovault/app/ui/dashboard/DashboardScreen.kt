@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import dev.photovault.app.AppContainer
 import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.ui.components.BadgeTone
+import dev.photovault.app.ui.components.ConfirmDeleteDialog
 import dev.photovault.app.ui.components.ErrorBanner
 import dev.photovault.app.ui.components.StatusBadge
 import dev.photovault.app.ui.theme.PhotoVaultTheme
@@ -97,6 +98,8 @@ fun DashboardScreen(
     var loading by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var flushingMemory by remember { mutableStateOf(false) }
+    var confirmFlushStaging by remember { mutableStateOf(false) }
+    var flushingStaging by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
     fun refreshAll(forceUsage: Boolean = false) {
@@ -613,6 +616,18 @@ fun DashboardScreen(
                                     color = PhotoVaultTheme.extendedColors.warning,
                                 )
                             }
+                            Spacer(Modifier.height(12.dp))
+                            OutlinedButton(
+                                onClick = { confirmFlushStaging = true },
+                                enabled = !flushingStaging,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                if (flushingStaging) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                Text("Flush verified staging files")
+                            }
                         }
                     }
                 }
@@ -679,6 +694,35 @@ fun DashboardScreen(
                 }
             }
         }
+    }
+
+    if (confirmFlushStaging) {
+        ConfirmDeleteDialog(
+            title = "Flush local staging?",
+            message = "Removes inactive temp files and local staged copies that pass live R2 verification. Photos not yet verified in R2 stay safely on disk.",
+            confirmLabel = "Flush verified",
+            onDismiss = { if (!flushingStaging) confirmFlushStaging = false },
+            onConfirm = {
+                confirmFlushStaging = false
+                flushingStaging = true
+                scope.launch {
+                    container.storageRepository.flushStaging()
+                        .onSuccess { res ->
+                            val msg = buildString {
+                                append("Removed ${res.removedFiles} verified (${UploadPolicy.formatBytes(res.freedBytes)})")
+                                if (res.tempFilesRemoved > 0) append(" • ${res.tempFilesRemoved} temp")
+                                if (res.skippedUnverifiedCount > 0) append(" • kept ${res.skippedUnverifiedCount} unverified")
+                                if (res.failedCount > 0) append(" • ${res.failedCount} failed")
+                            }
+                            snackbarHostState.showSnackbar(msg)
+                        }
+                        .onFailure { e ->
+                            snackbarHostState.showSnackbar(e.message ?: "Failed to flush local staging.")
+                        }
+                    flushingStaging = false
+                }
+            },
+        )
     }
 }
 

@@ -453,3 +453,44 @@ func TestLocalPipelineRetainsWhenR2UnavailableDuringCleanup(t *testing.T) {
 		t.Fatalf("local file must be retained when R2 unavailable during cleanup: %v", err)
 	}
 }
+
+func TestLocalPipelineFlushSafeStagingRemovesOnlyR2Verified(t *testing.T) {
+	ctx := context.Background()
+	st, svc, pipe, obj, mgr, _, _, _, _, _ := setupLocalEnv(t)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	pipe.SetClock(func() time.Time { return now })
+	svc.SetClock(func() time.Time { return now })
+
+	data := makeJPEG(1024)
+	batch, _ := svc.CreateBatchWithMode(ctx, []CreateFileRequest{
+		{Filename: "verified.jpg", ContentType: "image/jpeg", Size: int64(len(data))},
+		{Filename: "unverified.jpg", ContentType: "image/jpeg", Size: int64(len(data))},
+	}, store.UploadModeLocal)
+	verifiedFile := batch.Files[0]
+	unverifiedFile := batch.Files[1]
+	_, _ = svc.StageItemContent(ctx, batch.BatchID, verifiedFile.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data)))
+	_, _ = svc.StageItemContent(ctx, batch.BatchID, unverifiedFile.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data)))
+
+	// Upload & verify ONLY the first file in R2.
+	pipe.stepUploadToR2(ctx, func() store.UploadItem {
+		it, _ := st.GetUploadItem(ctx, verifiedFile.UploadID)
+		return *it
+	}())
+
+	res, err := pipe.FlushSafeStaging(ctx)
+	if err != nil {
+		t.Fatalf("FlushSafeStaging failed: %v", err)
+	}
+	if res.RemovedFiles != 1 || res.SkippedUnverifiedCount != 1 || res.FailedCount != 0 {
+		t.Fatalf("unexpected flush result: %+v", res)
+	}
+	if _, _, err := mgr.VerifyStagedFile("", verifiedFile.ObjectKey, 0); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected verified local copy removed, err=%v", err)
+	}
+	if _, _, err := mgr.VerifyStagedFile("", unverifiedFile.ObjectKey, int64(len(data))); err != nil {
+		t.Fatalf("unverified local copy must be preserved: %v", err)
+	}
+	if _, err := obj.HeadObject(ctx, verifiedFile.ObjectKey); err != nil {
+		t.Fatalf("R2 object must never be deleted by staging flush: %v", err)
+	}
+}
