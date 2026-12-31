@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -395,26 +396,42 @@ func (h *PhotoHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 		cursor = page.NextContinuationToken
 	}
 
-	var deletedKeys []string
-	var failedCount int
+	var (
+		deletedKeys []string
+		failedCount int
+	)
+	validKeys := make([]string, 0, len(keysToDelete))
 	for _, key := range keysToDelete {
-		if err := storage.ValidateKey(prefix, key); err != nil {
+		if err := storage.ValidateKey(prefix, key); err != nil || !strings.HasPrefix(key, fullPrefix) {
 			failedCount++
 			continue
 		}
-		if !strings.HasPrefix(key, fullPrefix) {
-			failedCount++
-			continue
-		}
-		if err := h.objectStore.DeleteObject(r.Context(), key); err != nil {
-			failedCount++
-			h.logger.Warn("failed to delete object inside folder",
+		validKeys = append(validKeys, key)
+	}
+
+	if batchDel, ok := h.objectStore.(storage.BatchDeleter); ok && len(validKeys) > 0 {
+		del, batchFailed, delErr := batchDel.DeleteObjects(r.Context(), validKeys)
+		deletedKeys = append(deletedKeys, del...)
+		failedCount += batchFailed
+		if delErr != nil {
+			h.logger.Error("batch delete objects inside folder failed",
 				slog.String("folder", normFolder),
-				slog.String("error", err.Error()),
+				slog.Int("deleted_so_far", len(deletedKeys)),
+				slog.String("error", delErr.Error()),
 			)
-			continue
 		}
-		deletedKeys = append(deletedKeys, key)
+	} else {
+		for _, key := range validKeys {
+			if err := h.objectStore.DeleteObject(r.Context(), key); err != nil {
+				failedCount++
+				h.logger.Warn("failed to delete object inside folder",
+					slog.String("folder", normFolder),
+					slog.String("error", err.Error()),
+				)
+				continue
+			}
+			deletedKeys = append(deletedKeys, key)
+		}
 	}
 
 	syncScheduled := false
@@ -422,12 +439,14 @@ func (h *PhotoHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 	if len(deletedKeys) > 0 {
 		h.uploadSvc.InvalidateUsageCache()
 		if h.gallery != nil {
-			if err := h.gallery.RequestSync(r.Context(), "delete", deletedKeys); err != nil {
+			syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := h.gallery.RequestSync(syncCtx, "delete", deletedKeys); err != nil {
 				syncErr = "failed to schedule gallery refresh"
 				h.logger.Error("failed to schedule gallery sync after folder deletion", slog.String("error", err.Error()))
 			} else {
 				syncScheduled = true
 			}
+			cancel()
 		}
 	}
 

@@ -35,6 +35,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -325,6 +326,10 @@ fun PhotosScreen(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
 
+            if (deletingFolder) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
             if (!errorMessage.isNullOrBlank()) {
                 ErrorBanner(
                     message = errorMessage!!,
@@ -405,6 +410,7 @@ fun PhotosScreen(
             },
             onConfirm = {
                 if (deletingFolder) return@ConfirmDeleteDialog
+                pendingDeleteFolder = null
                 deletingFolder = true
                 scope.launch {
                     container.photosRepository.deleteFolder(target, isLocalOnly = isLocalOnly)
@@ -415,21 +421,22 @@ fun PhotosScreen(
                                 res.hasMore -> "Deleted ${res.deletedCount} file(s). Delete again to remove remaining files."
                                 else -> "Deleted ${UploadPolicy.folderLeafName(target)} (${res.deletedCount} file(s))."
                             }
-                            snackbarHostState.showSnackbar(msg)
                             if (currentFolder == target && res.failedCount == 0 && !res.hasMore) {
                                 val parts = target.trimEnd('/').split('/').filter { it.isNotEmpty() }
                                 currentFolder = if (parts.size > 1) parts.dropLast(1).joinToString("/") + "/" else ""
                             }
+                            deletingFolder = false
                             if (!isLocalOnly) {
-                                container.storageRepository.refresh(forceRefresh = true)
-                                container.gallerySyncRepository.refresh()
+                                launch { container.storageRepository.refresh(forceRefresh = true) }
+                                launch { container.gallerySyncRepository.refresh() }
                             }
+                            snackbarHostState.showSnackbar(msg)
                         }
                         .onFailure { err ->
+                            deletingFolder = false
+                            errorMessage = err.message ?: "Failed to delete folder."
                             snackbarHostState.showSnackbar(err.message ?: "Failed to delete folder.")
                         }
-                    deletingFolder = false
-                    pendingDeleteFolder = null
                 }
             },
         )

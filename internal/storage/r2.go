@@ -352,6 +352,55 @@ func (r *R2Store) DeleteObject(ctx context.Context, key string) error {
 	return nil
 }
 
+// DeleteObjects removes up to 1000 validated objects per S3/R2 request, strictly scoped
+// to the configured prefix. Invalid keys are rejected and counted as failures without
+// sending them to R2.
+func (r *R2Store) DeleteObjects(ctx context.Context, keys []string) ([]string, int, error) {
+	if len(keys) == 0 {
+		return nil, 0, nil
+	}
+	const maxPerBatch = 1000
+	var (
+		deleted []string
+		failed  int
+	)
+	for start := 0; start < len(keys); start += maxPerBatch {
+		end := start + maxPerBatch
+		if end > len(keys) {
+			end = len(keys)
+		}
+		batch := make([]types.ObjectIdentifier, 0, end-start)
+		for _, k := range keys[start:end] {
+			if err := ValidateKey(r.prefix, k); err != nil {
+				failed++
+				continue
+			}
+			keyCopy := k
+			batch = append(batch, types.ObjectIdentifier{Key: aws.String(keyCopy)})
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		out, err := r.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: aws.String(r.bucket),
+			Delete: &types.Delete{
+				Objects: batch,
+				Quiet:   aws.Bool(false),
+			},
+		})
+		if err != nil {
+			return deleted, failed + len(batch), fmt.Errorf("batch delete objects: %w", err)
+		}
+		for _, d := range out.Deleted {
+			if d.Key != nil {
+				deleted = append(deleted, *d.Key)
+			}
+		}
+		failed += len(out.Errors)
+	}
+	return deleted, failed, nil
+}
+
 // CalculateUsage paginates through all objects under the configured prefix and sums size and count
 // without retaining the full object list in memory.
 func (r *R2Store) CalculateUsage(ctx context.Context) (*UsageStats, error) {

@@ -73,6 +73,12 @@ type PrefixLister interface {
 	ListPrefix(ctx context.Context, relPrefix, continuationToken string, maxKeys int32, useDelimiter bool) (*ListPage, error)
 }
 
+// BatchDeleter is optionally implemented by Store backends supporting bulk object deletion
+// (e.g. S3/R2 DeleteObjects up to 1000 keys per request).
+type BatchDeleter interface {
+	DeleteObjects(ctx context.Context, keys []string) (deleted []string, failed int, err error)
+}
+
 // UsageStats summarizes total storage consumption under the configured prefix.
 type UsageStats struct {
 	TotalBytes  int64
