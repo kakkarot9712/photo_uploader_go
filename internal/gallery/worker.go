@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -63,17 +64,24 @@ type Worker struct {
 	albumSyncDelays []time.Duration
 	now             func() time.Time
 
-	mu             sync.Mutex
-	state          store.GallerySyncState
-	syncInProgress bool
-	wakeCh         chan struct{}
-	stopOnce       sync.Once
-	stopCh         chan struct{}
-	doneCh         chan struct{}
-	albumWG        sync.WaitGroup
-	albumMu        sync.Mutex
-	albumIDs       map[string]string
-	started        bool
+	mu                 sync.Mutex
+	state              store.GallerySyncState
+	syncInProgress     bool
+	wakeCh             chan struct{}
+	stopOnce           sync.Once
+	stopCh             chan struct{}
+	doneCh             chan struct{}
+	albumWG            sync.WaitGroup
+	albumMu            sync.Mutex
+	albumIDs           map[string]string
+	pendingAlbums      map[string][]string
+	albumDelays        []time.Duration
+	albumRetryAttempt  int
+	albumGeneration    uint64
+	albumNextAttemptAt time.Time
+	albumRunning       bool
+	albumWakeCh        chan struct{}
+	started            bool
 }
 
 // NewWorker creates a new background gallery sync worker.
@@ -95,6 +103,7 @@ func NewWorker(
 		albumSyncDelays: []time.Duration{0, 10 * time.Second, 20 * time.Second, 40 * time.Second, 60 * time.Second},
 		now:             func() time.Time { return time.Now().UTC() },
 		wakeCh:          make(chan struct{}, 1),
+		albumWakeCh:     make(chan struct{}, 1),
 		stopCh:          make(chan struct{}),
 		doneCh:          make(chan struct{}),
 	}
@@ -513,53 +522,127 @@ func (w *Worker) scheduleAlbumSync(ctx context.Context, paths []string) {
 	prefix := w.r2Prefix
 	delays := append([]time.Duration(nil), w.albumSyncDelays...)
 	w.mu.Unlock()
+	if len(delays) == 0 {
+		delays = []time.Duration{0}
+	}
 
 	grouped := groupKeysByAlbum(prefix, paths)
 	if len(grouped) == 0 {
 		return
 	}
 
-	w.albumWG.Add(1)
-	go func() {
-		defer w.albumWG.Done()
-		w.syncAlbumsWithRetries(ctx, syncer, grouped, delays)
-	}()
+	// Resolve or create every target album upfront before handing keys to the
+	// background album-sync worker so albums exist before any asset-add work runs.
+	albumNames := make([]string, 0, len(grouped))
+	for albumName := range grouped {
+		albumNames = append(albumNames, albumName)
+	}
+	sort.Strings(albumNames)
+	for _, albumName := range albumNames {
+		if _, err := w.resolveOrCreateAlbumID(ctx, syncer, albumName); err != nil {
+			w.logger.Warn("immich album sync warning: upfront album create/resolve failed; will retry",
+				slog.String("album", albumName),
+				slog.String("error", err.Error()),
+			)
+		}
+	}
+
+	w.albumMu.Lock()
+	if w.pendingAlbums == nil {
+		w.pendingAlbums = make(map[string][]string, len(grouped))
+	}
+	for _, albumName := range albumNames {
+		w.pendingAlbums[albumName] = mergeAlbumKeys(w.pendingAlbums[albumName], grouped[albumName])
+	}
+	w.albumDelays = delays
+	w.albumRetryAttempt = 0
+	w.albumGeneration++
+	w.albumNextAttemptAt = w.now().Add(delays[0])
+	startWorker := !w.albumRunning
+	if startWorker {
+		w.albumRunning = true
+		w.albumWG.Add(1)
+	}
+	w.albumMu.Unlock()
+
+	if startWorker {
+		go w.runAlbumSyncLoop(ctx, syncer)
+	} else if w.albumWakeCh != nil {
+		select {
+		case w.albumWakeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
-func (w *Worker) syncAlbumsWithRetries(
-	ctx context.Context,
-	syncer AlbumSyncer,
-	grouped map[string][]string,
-	delays []time.Duration,
-) {
-	if len(delays) == 0 {
-		delays = []time.Duration{0}
-	}
-	pending := make(map[string][]string, len(grouped))
-	for album, keys := range grouped {
-		pending[album] = append([]string(nil), keys...)
-	}
+func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
+	defer w.albumWG.Done()
 
-	for attempt, delay := range delays {
-		if len(pending) == 0 {
+	for {
+		w.albumMu.Lock()
+		if len(w.pendingAlbums) == 0 {
+			w.albumRunning = false
+			w.albumMu.Unlock()
 			return
 		}
-		if delay > 0 {
-			timer := time.NewTimer(delay)
+		wait := w.albumNextAttemptAt.Sub(w.now())
+		if wait > 0 {
+			wakeCh := w.albumWakeCh
+			w.albumMu.Unlock()
+			timer := time.NewTimer(wait)
 			select {
 			case <-w.stopCh:
 				timer.Stop()
+				w.albumMu.Lock()
+				w.albumRunning = false
+				w.albumMu.Unlock()
 				return
 			case <-ctx.Done():
 				timer.Stop()
+				w.albumMu.Lock()
+				w.albumRunning = false
+				w.albumMu.Unlock()
 				return
+			case <-wakeCh:
+				timer.Stop()
+				continue
 			case <-timer.C:
+				continue
 			}
 		}
 
-		for albumName, keys := range pending {
-			var foundIDs []string
+		attempt := w.albumRetryAttempt
+		gen := w.albumGeneration
+		albumNames := make([]string, 0, len(w.pendingAlbums))
+		snapshot := make(map[string][]string, len(w.pendingAlbums))
+		for albumName, keys := range w.pendingAlbums {
+			albumNames = append(albumNames, albumName)
+			snapshot[albumName] = append([]string(nil), keys...)
+		}
+		w.albumMu.Unlock()
+		sort.Strings(albumNames)
+
+		for _, albumName := range albumNames {
+			select {
+			case <-w.stopCh:
+				w.albumMu.Lock()
+				w.albumRunning = false
+				w.albumMu.Unlock()
+				return
+			case <-ctx.Done():
+				w.albumMu.Lock()
+				w.albumRunning = false
+				w.albumMu.Unlock()
+				return
+			default:
+			}
+
+			keys := snapshot[albumName]
+			foundIDs := make([]string, 0, len(keys))
+			seenIDs := make(map[string]struct{}, len(keys))
+			foundKeys := make([]string, 0, len(keys))
 			var stillMissing []string
+
 			for _, key := range keys {
 				assetID, err := syncer.FindAssetIDByObjectKey(ctx, key)
 				if err != nil {
@@ -574,7 +657,11 @@ func (w *Worker) syncAlbumsWithRetries(
 					stillMissing = append(stillMissing, key)
 					continue
 				}
-				foundIDs = append(foundIDs, assetID)
+				foundKeys = append(foundKeys, key)
+				if _, dup := seenIDs[assetID]; !dup {
+					seenIDs[assetID] = struct{}{}
+					foundIDs = append(foundIDs, assetID)
+				}
 			}
 
 			if len(foundIDs) > 0 {
@@ -585,7 +672,6 @@ func (w *Worker) syncAlbumsWithRetries(
 						slog.Int("attempt", attempt+1),
 						slog.String("error", err.Error()),
 					)
-					pending[albumName] = keys
 					continue
 				}
 				if err := syncer.AddAssetsToAlbum(ctx, albumID, foundIDs); err != nil {
@@ -595,7 +681,6 @@ func (w *Worker) syncAlbumsWithRetries(
 						slog.Int("asset_count", len(foundIDs)),
 						slog.String("error", err.Error()),
 					)
-					pending[albumName] = keys
 					continue
 				}
 				w.logger.Info("immich album synced from R2 folder",
@@ -605,24 +690,86 @@ func (w *Worker) syncAlbumsWithRetries(
 				)
 			}
 
-			if len(stillMissing) == 0 {
-				delete(pending, albumName)
-			} else {
-				pending[albumName] = stillMissing
+			// Remove only keys whose assets were successfully added to the album,
+			// preserving any new keys queued concurrently for this same album.
+			if len(foundKeys) > 0 {
+				w.removeSyncedAlbumKeys(albumName, foundKeys)
 			}
 		}
-	}
 
-	if len(pending) > 0 {
-		remaining := 0
-		for _, keys := range pending {
-			remaining += len(keys)
+		w.albumMu.Lock()
+		if len(w.pendingAlbums) == 0 {
+			w.albumRunning = false
+			w.albumMu.Unlock()
+			return
 		}
-		w.logger.Warn("immich album sync finished with unindexed assets remaining",
-			slog.Int("remaining_albums", len(pending)),
-			slog.Int("remaining_assets", remaining),
-		)
+		// If a new batch arrived while we were running, immediately retry with its reset schedule.
+		if w.albumGeneration != gen {
+			w.albumMu.Unlock()
+			continue
+		}
+		w.albumRetryAttempt++
+		if w.albumRetryAttempt >= len(w.albumDelays) {
+			remainingAlbums := len(w.pendingAlbums)
+			remainingAssets := 0
+			for _, keys := range w.pendingAlbums {
+				remainingAssets += len(keys)
+			}
+			w.pendingAlbums = nil
+			w.albumRunning = false
+			w.albumMu.Unlock()
+			w.logger.Warn("immich album sync finished with unindexed assets remaining",
+				slog.Int("remaining_albums", remainingAlbums),
+				slog.Int("remaining_assets", remainingAssets),
+			)
+			return
+		}
+		w.albumNextAttemptAt = w.now().Add(w.albumDelays[w.albumRetryAttempt])
+		w.albumMu.Unlock()
 	}
+}
+
+func (w *Worker) removeSyncedAlbumKeys(albumName string, syncedKeys []string) {
+	done := make(map[string]struct{}, len(syncedKeys))
+	for _, k := range syncedKeys {
+		done[k] = struct{}{}
+	}
+	w.albumMu.Lock()
+	defer w.albumMu.Unlock()
+	existing := w.pendingAlbums[albumName]
+	if len(existing) == 0 {
+		delete(w.pendingAlbums, albumName)
+		return
+	}
+	remaining := existing[:0]
+	for _, k := range existing {
+		if _, ok := done[k]; !ok {
+			remaining = append(remaining, k)
+		}
+	}
+	if len(remaining) == 0 {
+		delete(w.pendingAlbums, albumName)
+	} else {
+		w.pendingAlbums[albumName] = remaining
+	}
+}
+
+func mergeAlbumKeys(existing, added []string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(added))
+	out := make([]string, 0, len(existing)+len(added))
+	for _, k := range existing {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	for _, k := range added {
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // resolveOrCreateAlbumID serializes album lookup and creation across concurrent

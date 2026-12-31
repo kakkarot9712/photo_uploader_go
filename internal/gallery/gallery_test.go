@@ -689,14 +689,18 @@ func TestAlbumSyncConcurrentBatchesNoDuplicateAlbum(t *testing.T) {
 		mu             sync.Mutex
 		albums         []ImmichAlbum
 		createdAlbums  []string
-		addedByAlbumID = make(map[string][]string)
+		addedByAlbumID = make(map[string]map[string]struct{})
 		nextAlbumNum   int
+		inFlightAdd    atomic.Int32
+		maxInFlightAdd atomic.Int32
+		albumCreatedAt atomic.Bool
+		searchSawAlbum atomic.Bool
+		firstSearch    atomic.Bool
 	)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/albums":
-			// Slight delay to widen any race window if album resolution isn't serialized.
 			time.Sleep(15 * time.Millisecond)
 			mu.Lock()
 			snapshot := append([]ImmichAlbum(nil), albums...)
@@ -717,8 +721,12 @@ func TestAlbumSyncConcurrentBatchesNoDuplicateAlbum(t *testing.T) {
 			albums = append(albums, created)
 			createdAlbums = append(createdAlbums, body.AlbumName)
 			mu.Unlock()
+			albumCreatedAt.Store(true)
 			_ = json.NewEncoder(w).Encode(created)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			if firstSearch.CompareAndSwap(false, true) {
+				searchSawAlbum.Store(albumCreatedAt.Load())
+			}
 			var body struct {
 				OriginalFileName string `json:"originalFileName"`
 			}
@@ -735,13 +743,28 @@ func TestAlbumSyncConcurrentBatchesNoDuplicateAlbum(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/albums/") && strings.HasSuffix(r.URL.Path, "/assets"):
+			cur := inFlightAdd.Add(1)
+			for {
+				prev := maxInFlightAdd.Load()
+				if cur <= prev || maxInFlightAdd.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlightAdd.Add(-1)
+			time.Sleep(15 * time.Millisecond)
+
 			albumID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/albums/"), "/assets")
 			var body struct {
 				IDs []string `json:"ids"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
-			addedByAlbumID[albumID] = append(addedByAlbumID[albumID], body.IDs...)
+			if addedByAlbumID[albumID] == nil {
+				addedByAlbumID[albumID] = make(map[string]struct{})
+			}
+			for _, id := range body.IDs {
+				addedByAlbumID[albumID][id] = struct{}{}
+			}
 			mu.Unlock()
 			_, _ = w.Write([]byte(`[]`))
 		default:
@@ -769,18 +792,35 @@ func TestAlbumSyncConcurrentBatchesNoDuplicateAlbum(t *testing.T) {
 	w.SetR2Prefix("galleries/personal/")
 	w.SetAlbumSyncDelays([]time.Duration{0, 20 * time.Millisecond})
 
-	// Simulate 200 photos uploaded in two overlapping batches of 100 into a new "Alice" folder.
+	// Simulate 200 photos uploaded in two overlapping batches of 100 into a new "Alice" folder
+	// (with batch2 overlapping batch1 keys, just as Worker.runOnce/mergePaths does).
 	batch1 := make([]string, 100)
-	batch2 := make([]string, 100)
+	batch2 := make([]string, 200)
 	for i := range 100 {
 		batch1[i] = fmt.Sprintf("galleries/personal/Alice/batch1-%03d.jpg", i)
-		batch2[i] = fmt.Sprintf("galleries/personal/Alice/batch2-%03d.jpg", i)
+		batch2[i] = batch1[i]
+		batch2[100+i] = fmt.Sprintf("galleries/personal/Alice/batch2-%03d.jpg", i)
 	}
 
-	// Launch both album sync goroutines concurrently (as executeSync does when batches complete back-to-back).
-	w.scheduleAlbumSync(ctx, batch1)
-	w.scheduleAlbumSync(ctx, batch2)
+	var scheduleWG sync.WaitGroup
+	scheduleWG.Add(2)
+	go func() {
+		defer scheduleWG.Done()
+		w.scheduleAlbumSync(ctx, batch1)
+	}()
+	go func() {
+		defer scheduleWG.Done()
+		w.scheduleAlbumSync(ctx, batch2)
+	}()
+	scheduleWG.Wait()
 	w.albumWG.Wait()
+
+	if !searchSawAlbum.Load() {
+		t.Fatalf("expected Alice album to be created upfront before first asset search")
+	}
+	if maxInFlightAdd.Load() > 1 {
+		t.Fatalf("expected serialized AddAssetsToAlbum calls, got max concurrency %d", maxInFlightAdd.Load())
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -788,7 +828,105 @@ func TestAlbumSyncConcurrentBatchesNoDuplicateAlbum(t *testing.T) {
 		t.Fatalf("expected exactly 1 Alice album created, got %v", createdAlbums)
 	}
 	if len(addedByAlbumID["alb-alice-1"]) != 200 {
-		t.Fatalf("expected all 200 assets in alb-alice-1, got %d (albums: %v)", len(addedByAlbumID["alb-alice-1"]), albums)
+		t.Fatalf("expected all 200 unique assets in alb-alice-1, got %d (albums: %v)", len(addedByAlbumID["alb-alice-1"]), albums)
+	}
+}
+
+func TestAlbumSyncPartialAddResponseRetriesAndPreservesAll(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		albums         = []ImmichAlbum{{ID: "alb-alice", AlbumName: "Alice"}}
+		albumAssets    = make(map[string]bool)
+		failOnce       = true
+		addCallCounter int
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/albums":
+			_ = json.NewEncoder(w).Encode(albums)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			var body struct {
+				OriginalFileName string `json:"originalFileName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"assets": map[string]any{
+					"items": []map[string]string{
+						{
+							"id":               "id-" + body.OriginalFileName,
+							"originalFileName": body.OriginalFileName,
+							"originalPath":     "/mnt/r2/galleries/personal/Alice/" + body.OriginalFileName,
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/albums/alb-alice/assets":
+			var body struct {
+				IDs []string `json:"ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			addCallCounter++
+			type res struct {
+				ID      string `json:"id"`
+				Success bool   `json:"success"`
+				Error   string `json:"error,omitempty"`
+			}
+			resp := make([]res, 0, len(body.IDs))
+			for _, id := range body.IDs {
+				if failOnce && id == "id-p2.jpg" {
+					failOnce = false
+					resp = append(resp, res{ID: id, Success: false, Error: "not_found"})
+					continue
+				}
+				if albumAssets[id] {
+					resp = append(resp, res{ID: id, Success: false, Error: "duplicate"})
+					continue
+				}
+				albumAssets[id] = true
+				resp = append(resp, res{ID: id, Success: true})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(resp)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	im := NewImmichClient(ImmichConfig{
+		BaseURL:   ts.URL,
+		APIKey:    "secret",
+		LibraryID: "lib-1",
+	})
+	w := NewWorker(st, &fakeRclone{}, im, logger, 0)
+	w.SetR2Prefix("galleries/personal/")
+	w.SetAlbumSyncDelays([]time.Duration{0, 10 * time.Millisecond})
+
+	w.scheduleAlbumSync(ctx, []string{
+		"galleries/personal/Alice/p1.jpg",
+		"galleries/personal/Alice/p2.jpg",
+	})
+	w.albumWG.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if addCallCounter < 2 {
+		t.Fatalf("expected retry after partial failure response, got %d call(s)", addCallCounter)
+	}
+	if !albumAssets["id-p1.jpg"] || !albumAssets["id-p2.jpg"] {
+		t.Fatalf("expected both assets in album, got %v", albumAssets)
 	}
 }
 

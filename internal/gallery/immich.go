@@ -216,13 +216,30 @@ func (c *ImmichClient) CreateAlbum(ctx context.Context, name string) (*ImmichAlb
 }
 
 // AddAssetsToAlbum adds asset UUIDs to an existing Immich album via PUT /api/albums/{id}/assets.
+// Duplicates are deduplicated both client-side and when Immich reports error="duplicate".
 func (c *ImmichClient) AddAssetsToAlbum(ctx context.Context, albumID string, assetIDs []string) error {
 	if len(assetIDs) == 0 {
 		return nil
 	}
+	seen := make(map[string]struct{}, len(assetIDs))
+	uniqueIDs := make([]string, 0, len(assetIDs))
+	for _, id := range assetIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return nil
+	}
 	payload, err := json.Marshal(struct {
 		IDs []string `json:"ids"`
-	}{IDs: assetIDs})
+	}{IDs: uniqueIDs})
 	if err != nil {
 		return err
 	}
@@ -239,10 +256,34 @@ func (c *ImmichClient) AddAssetsToAlbum(ctx context.Context, albumID string, ass
 		return fmt.Errorf("immich add album assets request: %w", err)
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("immich add album assets returned status %d", resp.StatusCode)
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var results []struct {
+			ID      string `json:"id"`
+			Success bool   `json:"success"`
+			Error   string `json:"error"`
+		}
+		if err := json.Unmarshal(trimmed, &results); err == nil {
+			var failedCount int
+			var firstErr string
+			for _, r := range results {
+				if r.Success || strings.EqualFold(r.Error, "duplicate") {
+					continue
+				}
+				failedCount++
+				if firstErr == "" {
+					firstErr = fmt.Sprintf("%s:%s", r.ID, r.Error)
+				}
+			}
+			if failedCount > 0 {
+				return fmt.Errorf("immich add album assets reported %d failure(s) (first: %s)", failedCount, firstErr)
+			}
+		}
 	}
 	return nil
 }
