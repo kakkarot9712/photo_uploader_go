@@ -8,8 +8,10 @@ import {
   type ReactNode,
 } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { buildApiUrl, getCsrfToken } from '../../api/client';
 import { api } from '../../api/endpoints';
 import { useToast } from '../../hooks/useToast';
+import { loadSessionToken } from '../../platform/auth-storage';
 import type { AppMetaResponse, PresignedFile } from '../../types/api';
 import {
   extractRelativeFolder,
@@ -23,6 +25,7 @@ import {
 } from '../../utils/upload-policy';
 import {
   isPresignedExpired,
+  putFileToLocalStaging,
   putFileToPresignedUrl,
   runWithConcurrency,
   UploadCancelledError,
@@ -54,6 +57,7 @@ export interface UploadQueueItem {
   error?: string;
   batchId?: string;
   uploadId?: string;
+  uploadMode?: 'local' | 'remote';
   presigned?: PresignedFile;
   photoId?: string;
 }
@@ -85,14 +89,49 @@ interface UploadQueueContextValue {
   startUploads: (concurrency: number, meta?: AppMetaResponse | null) => Promise<void>;
   cancelItem: (id: string) => void;
   cancelAll: () => void;
-  retryItem: (id: string, concurrency: number) => Promise<void>;
-  retryFailed: (concurrency: number) => Promise<void>;
+  retryItem: (id: string, concurrency: number, meta?: AppMetaResponse | null) => Promise<void>;
+  retryFailed: (concurrency: number, meta?: AppMetaResponse | null) => Promise<void>;
   removeItem: (id: string) => void;
   clearCompleted: () => void;
   clearAll: () => void;
 }
 
 const UploadQueueContext = createContext<UploadQueueContextValue | null>(null);
+
+const DEFAULT_LOCAL_STAGING_CONCURRENCY = 2;
+const MAX_LOCAL_STAGING_429_RETRIES = 6;
+
+function resolveEffectiveConcurrency(
+  requested: number,
+  useLocalStaging: boolean,
+  meta?: AppMetaResponse | null,
+): number {
+  const safeRequested = Math.max(1, Math.floor(requested));
+  if (!useLocalStaging) return safeRequested;
+  const serverCap =
+    meta?.localStagingMaxConcurrent && meta.localStagingMaxConcurrent > 0
+      ? Math.floor(meta.localStagingMaxConcurrent)
+      : DEFAULT_LOCAL_STAGING_CONCURRENCY;
+  return Math.max(1, Math.min(safeRequested, serverCap));
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new UploadCancelledError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new UploadCancelledError());
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function makeLocalId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
@@ -105,6 +144,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
   const [isRunning, setIsRunning] = useState(false);
 
   const itemsRef = useRef<UploadQueueItem[]>([]);
+  const lastMetaRef = useRef<AppMetaResponse | null>(null);
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
   const cancelledAllRef = useRef(false);
   const progressSamplesRef = useRef<Map<string, { loaded: number; time: number; speed: number }>>(
@@ -131,6 +171,9 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
 
   const enqueueFiles = useCallback(
     (files: Array<File | PickedFile>, meta?: AppMetaResponse | null, targetFolder?: string) => {
+      if (meta !== undefined) {
+        lastMetaRef.current = meta;
+      }
       const baseNorm = normalizeFolderPrefix(targetFolder);
       if (baseNorm.error) {
         showToast(baseNorm.error, 'error');
@@ -222,11 +265,18 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
   );
 
   const uploadSingleWithRefresh = useCallback(
-    async (itemId: string, initialBatchId: string, initialPresigned: PresignedFile) => {
+    async (
+      itemId: string,
+      initialBatchId: string,
+      initialPresigned: PresignedFile,
+      batchMode?: 'local' | 'remote',
+    ): Promise<'failed' | 'staged' | 'remote_uploaded'> => {
       const snapshot = itemsRef.current.find((i) => i.id === itemId);
-      if (!snapshot) return false;
+      if (!snapshot) return 'failed';
 
       let presigned = initialPresigned;
+      const isLocal =
+        batchMode === 'local' || presigned.uploadMode === 'local';
       const controller = new AbortController();
       abortControllersRef.current.set(itemId, controller);
 
@@ -238,6 +288,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
         error: undefined,
         batchId: initialBatchId,
         uploadId: presigned.uploadId,
+        uploadMode: isLocal ? 'local' : 'remote',
         presigned,
       });
 
@@ -257,6 +308,51 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       };
 
       try {
+        if (isLocal) {
+          if (!presigned.localUploadUrl) {
+            patchItem(itemId, {
+              state: 'failed',
+              speedBps: 0,
+              error: 'Local staging upload URL missing from server response.',
+            });
+            return 'failed';
+          }
+          const token = await loadSessionToken();
+          const csrfToken = getCsrfToken();
+          const targetUrl = buildApiUrl(presigned.localUploadUrl);
+          for (let attempt = 0; ; attempt++) {
+            try {
+              await putFileToLocalStaging(snapshot.file, targetUrl, snapshot.contentType, {
+                token,
+                csrfToken,
+                signal: controller.signal,
+                onProgress: handleProgress,
+              });
+              break;
+            } catch (err) {
+              if (
+                err instanceof UploadHttpError &&
+                err.status === 429 &&
+                attempt < MAX_LOCAL_STAGING_429_RETRIES &&
+                !controller.signal.aborted
+              ) {
+                patchItem(itemId, { loaded: 0, speedBps: 0, error: undefined });
+                const waitMs = Math.min(10_000, (err.retryAfterMs ?? 2000) + attempt * 500);
+                await sleepAbortable(waitMs, controller.signal);
+                continue;
+              }
+              throw err;
+            }
+          }
+          patchItem(itemId, {
+            state: 'completed',
+            loaded: snapshot.size,
+            speedBps: 0,
+            error: undefined,
+          });
+          return 'staged';
+        }
+
         if (isPresignedExpired(presigned.expiresAt)) {
           const refreshed = await api.refreshUploadBatch(initialBatchId, [presigned.uploadId]);
           if (refreshed.files[0]) {
@@ -269,14 +365,14 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
           signal: controller.signal,
           onProgress: handleProgress,
         });
-        return true;
+        return 'remote_uploaded';
       } catch (err) {
         if (err instanceof UploadCancelledError || controller.signal.aborted) {
           patchItem(itemId, { state: 'cancelled', speedBps: 0, error: 'Cancelled' });
-          return false;
+          return 'failed';
         }
-        // Automatically refresh an expired presigned URL once and retry transparently.
-        if (err instanceof UploadHttpError && err.isExpired) {
+        // Automatically refresh an expired presigned URL once and retry transparently (remote mode only).
+        if (!isLocal && err instanceof UploadHttpError && err.isExpired) {
           try {
             const refreshed = await api.refreshUploadBatch(initialBatchId, [presigned.uploadId]);
             const nextPresigned = refreshed.files[0];
@@ -286,18 +382,18 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
                 signal: controller.signal,
                 onProgress: handleProgress,
               });
-              return true;
+              return 'remote_uploaded';
             }
           } catch (retryErr) {
             const msg =
               retryErr instanceof Error ? retryErr.message : 'Failed after refreshing upload URL.';
             patchItem(itemId, { state: 'failed', speedBps: 0, error: msg });
-            return false;
+            return 'failed';
           }
         }
         const msg = err instanceof Error ? err.message : 'Upload failed.';
         patchItem(itemId, { state: 'failed', speedBps: 0, error: msg });
-        return false;
+        return 'failed';
       } finally {
         abortControllersRef.current.delete(itemId);
         progressSamplesRef.current.delete(itemId);
@@ -354,10 +450,16 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       const queue = itemsRef.current.filter((it) => it.state === 'queued');
       if (queue.length === 0) return;
 
+      if (meta !== undefined) {
+        lastMetaRef.current = meta;
+      }
+      const effectiveMeta = meta ?? lastMetaRef.current;
+      const useLocalStaging = effectiveMeta?.localStagingEnabled === true;
+
       cancelledAllRef.current = false;
       setIsRunning(true);
-      const maxBatchSize = Math.max(1, meta?.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE);
-      let verifiedAny = false;
+      const maxBatchSize = Math.max(1, effectiveMeta?.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE);
+      let refreshQueries = false;
 
       try {
         for (let offset = 0; offset < queue.length; offset += maxBatchSize) {
@@ -377,6 +479,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
                 size: it.size,
                 ...(it.folder ? { folder: it.folder } : {}),
               })),
+              useLocalStaging ? 'local' : undefined,
             );
           } catch (err) {
             const msg = err instanceof Error ? err.message : 'Failed to create upload batch.';
@@ -387,6 +490,12 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
             continue;
           }
 
+          const batchMode = batchResp.uploadMode ?? (useLocalStaging ? 'local' : 'remote');
+          const effectiveConcurrency = resolveEffectiveConcurrency(
+            concurrency,
+            batchMode === 'local',
+            effectiveMeta,
+          );
           const paired = chunk.map((it, idx) => ({
             localItem: it,
             presigned: batchResp.files[idx],
@@ -394,26 +503,34 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
 
           const uploadedMap = new Map<string, string>();
 
-          await runWithConcurrency(paired, concurrency, async ({ localItem, presigned }) => {
+          await runWithConcurrency(paired, effectiveConcurrency, async ({ localItem, presigned }) => {
             if (cancelledAllRef.current) {
               patchItem(localItem.id, { state: 'cancelled', error: 'Cancelled' });
               return;
             }
-            const ok = await uploadSingleWithRefresh(localItem.id, batchResp.batchId, presigned);
-            if (ok) {
+            const outcome = await uploadSingleWithRefresh(
+              localItem.id,
+              batchResp.batchId,
+              presigned,
+              batchMode,
+            );
+            if (outcome === 'remote_uploaded') {
               uploadedMap.set(presigned.uploadId, localItem.id);
+            } else if (outcome === 'staged') {
+              refreshQueries = true;
             }
           });
 
           if (uploadedMap.size > 0) {
             await verifyUploadedChunk(batchResp.batchId, uploadedMap);
-            verifiedAny = true;
+            refreshQueries = true;
           }
         }
 
-        if (verifiedAny) {
+        if (refreshQueries) {
           await Promise.all([
             queryClient.invalidateQueries({ queryKey: ['storage-usage'] }),
+            queryClient.invalidateQueries({ queryKey: ['staging-status'] }),
             queryClient.invalidateQueries({ queryKey: ['gallery-status'] }),
             queryClient.invalidateQueries({ queryKey: ['photos'] }),
             queryClient.invalidateQueries({ queryKey: ['photo-folders'] }),
@@ -427,30 +544,63 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
   );
 
   const retryItemsList = useCallback(
-    async (targetIds: string[], concurrency: number) => {
+    async (targetIds: string[], concurrency: number, meta?: AppMetaResponse | null) => {
       if (isRunning || targetIds.length === 0) return;
+      if (meta !== undefined) {
+        lastMetaRef.current = meta;
+      }
+      const effectiveMeta = meta ?? lastMetaRef.current;
+      const useLocalStaging = effectiveMeta?.localStagingEnabled === true;
+
       cancelledAllRef.current = false;
       setIsRunning(true);
-      let verifiedAny = false;
+      let refreshQueries = false;
 
       try {
-        // Items that already belong to a server batch can refresh their presigned URLs directly.
-        const withBatch = new Map<string, UploadQueueItem[]>();
+        // Items that already belong to a server batch can retry directly:
+        // local-mode items re-PUT to localUploadUrl; remote-mode items refresh presigned URLs.
+        const localWithBatch: UploadQueueItem[] = [];
+        const remoteWithBatch = new Map<string, UploadQueueItem[]>();
         const withoutBatch: UploadQueueItem[] = [];
 
         for (const id of targetIds) {
           const item = itemsRef.current.find((i) => i.id === id);
           if (!item) continue;
           if (item.batchId && item.uploadId) {
-            const list = withBatch.get(item.batchId) ?? [];
-            list.push(item);
-            withBatch.set(item.batchId, list);
+            if (item.uploadMode === 'local' && item.presigned?.localUploadUrl) {
+              localWithBatch.push(item);
+            } else if (item.uploadMode !== 'local') {
+              const list = remoteWithBatch.get(item.batchId) ?? [];
+              list.push(item);
+              remoteWithBatch.set(item.batchId, list);
+            } else {
+              withoutBatch.push(item);
+            }
           } else {
             withoutBatch.push(item);
           }
         }
 
-        for (const [batchId, group] of withBatch.entries()) {
+        if (localWithBatch.length > 0 && !cancelledAllRef.current) {
+          const localConcurrency = resolveEffectiveConcurrency(concurrency, true, effectiveMeta);
+          await runWithConcurrency(localWithBatch, localConcurrency, async (item) => {
+            if (cancelledAllRef.current) {
+              patchItem(item.id, { state: 'cancelled', error: 'Cancelled' });
+              return;
+            }
+            const outcome = await uploadSingleWithRefresh(
+              item.id,
+              item.batchId!,
+              item.presigned!,
+              'local',
+            );
+            if (outcome === 'staged') {
+              refreshQueries = true;
+            }
+          });
+        }
+
+        for (const [batchId, group] of remoteWithBatch.entries()) {
           if (cancelledAllRef.current) break;
           let refreshedMap = new Map<string, PresignedFile>();
           try {
@@ -473,19 +623,19 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
               patchItem(item.id, { state: 'failed', error: 'Unable to refresh upload URL.' });
               return;
             }
-            const ok = await uploadSingleWithRefresh(item.id, batchId, presigned);
-            if (ok) {
+            const outcome = await uploadSingleWithRefresh(item.id, batchId, presigned, 'remote');
+            if (outcome === 'remote_uploaded') {
               uploadedMap.set(presigned.uploadId, item.id);
             }
           });
           if (uploadedMap.size > 0) {
             await verifyUploadedChunk(batchId, uploadedMap);
-            verifiedAny = true;
+            refreshQueries = true;
           }
         }
 
         // Re-create a new batch for items that failed before batch creation (or unrefreshable items).
-        const validNew = withoutBatch.filter((it) => validatePhotoFile(it.file).valid);
+        const validNew = withoutBatch.filter((it) => validatePhotoFile(it.file, effectiveMeta).valid);
         if (validNew.length > 0 && !cancelledAllRef.current) {
           for (const it of validNew) {
             patchItem(it.id, { state: 'preparing', error: undefined });
@@ -498,25 +648,35 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
                 size: it.size,
                 ...(it.folder ? { folder: it.folder } : {}),
               })),
+              useLocalStaging ? 'local' : undefined,
+            );
+            const batchMode = batchResp.uploadMode ?? (useLocalStaging ? 'local' : 'remote');
+            const effectiveConcurrency = resolveEffectiveConcurrency(
+              concurrency,
+              batchMode === 'local',
+              effectiveMeta,
             );
             const uploadedMap = new Map<string, string>();
             await runWithConcurrency(
               validNew.map((it, idx) => ({ localItem: it, presigned: batchResp.files[idx] })),
-              concurrency,
+              effectiveConcurrency,
               async ({ localItem, presigned }) => {
-                const ok = await uploadSingleWithRefresh(
+                const outcome = await uploadSingleWithRefresh(
                   localItem.id,
                   batchResp.batchId,
                   presigned,
+                  batchMode,
                 );
-                if (ok) {
+                if (outcome === 'remote_uploaded') {
                   uploadedMap.set(presigned.uploadId, localItem.id);
+                } else if (outcome === 'staged') {
+                  refreshQueries = true;
                 }
               },
             );
             if (uploadedMap.size > 0) {
               await verifyUploadedChunk(batchResp.batchId, uploadedMap);
-              verifiedAny = true;
+              refreshQueries = true;
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : 'Retry failed.';
@@ -526,9 +686,10 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
           }
         }
 
-        if (verifiedAny) {
+        if (refreshQueries) {
           await Promise.all([
             queryClient.invalidateQueries({ queryKey: ['storage-usage'] }),
+            queryClient.invalidateQueries({ queryKey: ['staging-status'] }),
             queryClient.invalidateQueries({ queryKey: ['gallery-status'] }),
             queryClient.invalidateQueries({ queryKey: ['photos'] }),
             queryClient.invalidateQueries({ queryKey: ['photo-folders'] }),
@@ -542,18 +703,18 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
   );
 
   const retryItem = useCallback(
-    async (id: string, concurrency: number) => {
-      await retryItemsList([id], concurrency);
+    async (id: string, concurrency: number, meta?: AppMetaResponse | null) => {
+      await retryItemsList([id], concurrency, meta);
     },
     [retryItemsList],
   );
 
   const retryFailed = useCallback(
-    async (concurrency: number) => {
+    async (concurrency: number, meta?: AppMetaResponse | null) => {
       const failedIds = itemsRef.current
         .filter((it) => it.state === 'failed' || it.state === 'cancelled')
         .map((it) => it.id);
-      await retryItemsList(failedIds, concurrency);
+      await retryItemsList(failedIds, concurrency, meta);
     },
     [retryItemsList],
   );

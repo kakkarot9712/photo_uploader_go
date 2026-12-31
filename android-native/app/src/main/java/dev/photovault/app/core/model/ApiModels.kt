@@ -49,6 +49,8 @@ data class AppMetaResponse(
     val maxStorageBytes: Long = 0L,
     val allowedMimeTypes: List<String> = UploadPolicy.DEFAULT_ALLOWED_MIMES,
     val presignedUrlTtlSeconds: Long = 900L,
+    val localStagingEnabled: Boolean = false,
+    val localStagingMaxConcurrent: Int? = null,
 )
 
 @Serializable
@@ -62,6 +64,7 @@ data class CreateFileRequest(
 @Serializable
 data class CreateBatchRequest(
     val files: List<CreateFileRequest>,
+    val uploadMode: String? = null,
 )
 
 @Serializable
@@ -73,7 +76,9 @@ data class UploadIdsRequest(
 data class PresignedFile(
     val uploadId: String,
     val objectKey: String,
-    val uploadUrl: String,
+    val uploadMode: String? = null,
+    val uploadUrl: String = "",
+    val localUploadUrl: String? = null,
     val method: String = "PUT",
     val headers: Map<String, String> = emptyMap(),
     val expiresAt: String = "",
@@ -82,6 +87,7 @@ data class PresignedFile(
 @Serializable
 data class CreateBatchResponse(
     val batchId: String,
+    val uploadMode: String? = null,
     val files: List<PresignedFile>,
 )
 

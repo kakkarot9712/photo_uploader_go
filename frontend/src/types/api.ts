@@ -210,4 +210,5 @@ export interface AppMetaResponse {
   allowedMimeTypes: string[];
   presignedUrlTtlSeconds: number;
   localStagingEnabled?: boolean;
+  localStagingMaxConcurrent?: number;
 }

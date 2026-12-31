@@ -222,4 +222,85 @@ class PhotoVaultApiClientTest {
         assertNull(recorded.getHeader("Authorization"))
         assertNull(recorded.getHeader("X-CSRF-Token"))
     }
+
+    @Test
+    fun getMeta_parsesLocalStagingEnabledFlag() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """{"version":"1.0.0","maxUploadSizeBytes":104857600,"maxBatchSize":50,"localStagingEnabled":true,"localStagingMaxConcurrent":2}""",
+                ),
+        )
+        val meta = client.getMeta()
+        assertTrue(meta.localStagingEnabled)
+        assertEquals(2, meta.localStagingMaxConcurrent)
+    }
+
+    @Test
+    fun createBatchLocalMode_sendsUploadModeAndParsesLocalUploadUrl() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(201)
+                .setBody(
+                    """
+                    {
+                      "batchId": "b-local",
+                      "uploadMode": "local",
+                      "files": [
+                        {
+                          "uploadId": "u-local",
+                          "objectKey": "photos/2026/12/a.jpg",
+                          "uploadMode": "local",
+                          "uploadUrl": "",
+                          "localUploadUrl": "/api/v1/uploads/batches/b-local/items/u-local/content",
+                          "method": "PUT",
+                          "headers": {"Content-Type": "image/jpeg"},
+                          "expiresAt": "2026-12-30T00:00:00Z"
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        val resp = client.createUploadBatch(
+            files = listOf(CreateFileRequest("a.jpg", "image/jpeg", 1234L)),
+            uploadMode = "local",
+        )
+        assertEquals("local", resp.uploadMode)
+        assertEquals("/api/v1/uploads/batches/b-local/items/u-local/content", resp.files.single().localUploadUrl)
+        assertEquals("", resp.files.single().uploadUrl)
+
+        val recorded = server.takeRequest()
+        assertTrue(recorded.body.readUtf8().contains("\"uploadMode\":\"local\""))
+    }
+
+    @Test
+    fun localStagingPutRequest_attachesBearerCsrfAndContentType() = runTest {
+        server.enqueue(MockResponse().setResponseCode(202).setBody("""{"lifecycleState":"STAGED_LOCALLY"}"""))
+        val req = client.buildLocalStagingPutRequest(
+            localUploadPath = "/api/v1/uploads/batches/b-local/items/u-local/content",
+            body = byteArrayOf(1, 2, 3).toRequestBody(),
+            contentType = "image/jpeg",
+        )
+        client.localStagingHttpClient.newCall(req).execute().use { resp ->
+            assertEquals(202, resp.code)
+        }
+        val recorded = server.takeRequest()
+        assertEquals("PUT", recorded.method)
+        assertEquals("/api/v1/uploads/batches/b-local/items/u-local/content", recorded.path)
+        assertEquals("Bearer sess-secret-123", recorded.getHeader("Authorization"))
+        assertEquals("csrf-secret-456", recorded.getHeader("X-CSRF-Token"))
+        assertEquals("image/jpeg", recorded.getHeader("Content-Type"))
+    }
+
+    @Test
+    fun parseErrorEnvelope_extracts507Message() {
+        val (code, message) = client.parseErrorEnvelope(
+            """{"error":{"code":"staging_capacity_exceeded","message":"local staging storage capacity exhausted; retry later"}}""",
+            507,
+        )
+        assertEquals("staging_capacity_exceeded", code)
+        assertEquals("local staging storage capacity exhausted; retry later", message)
+    }
 }

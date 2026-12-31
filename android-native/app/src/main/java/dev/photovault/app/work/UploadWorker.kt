@@ -29,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.encodeToString
@@ -64,8 +65,9 @@ class UploadWorker(
         }
 
         val meta = container.metaRepository.refresh().getOrNull() ?: container.metaRepository.meta.value
+        val useLocalStaging = meta?.localStagingEnabled == true
         val maxBatchSize = (meta?.maxBatchSize ?: UploadPolicy.DEFAULT_MAX_BATCH_SIZE).coerceIn(1, 200)
-        val concurrency = prefs.settings.value.uploadConcurrency.coerceIn(1, 8)
+        val userConcurrency = prefs.settings.value.uploadConcurrency.coerceIn(1, 8)
         val totalCount = queued.size
         val doneCount = AtomicInteger(0)
 
@@ -115,6 +117,7 @@ class UploadWorker(
                     api = api,
                     dao = dao,
                     initialChunk = chunk,
+                    useLocalStaging = useLocalStaging,
                     doneCount = doneCount,
                 )
                 val createdBatch = when (batchResult) {
@@ -130,16 +133,27 @@ class UploadWorker(
                     }
                 }
 
+                val batchMode = createdBatch.uploadMode
+                    ?: if (useLocalStaging) "local" else "remote"
+                val batchConcurrency = if (batchMode == "local") {
+                    val serverCap = meta?.localStagingMaxConcurrent?.takeIf { it > 0 } ?: DEFAULT_LOCAL_STAGING_CONCURRENCY
+                    userConcurrency.coerceAtMost(serverCap).coerceAtLeast(1)
+                } else {
+                    userConcurrency
+                }
                 val itemById = HashMap<String, UploadQueueEntity>(chunk.size)
                 val presignedByItemId = HashMap<String, PresignedFile>(chunk.size)
+                val isLocalByItemId = HashMap<String, Boolean>(chunk.size)
                 chunk.zip(createdBatch.files).forEach { (item, presigned) ->
+                    val isLocalItem = batchMode == "local" || presigned.uploadMode == "local"
+                    val targetUrl = if (isLocalItem) presigned.localUploadUrl.orEmpty() else presigned.uploadUrl
                     val headersJson = json.encodeToString(presigned.headers)
                     dao.assignPresigned(
                         id = item.id,
                         batchId = createdBatch.batchId,
                         uploadId = presigned.uploadId,
                         objectKey = presigned.objectKey,
-                        presignedUrl = presigned.uploadUrl,
+                        presignedUrl = targetUrl,
                         presignedHeadersJson = headersJson,
                         expiresAt = presigned.expiresAt,
                         state = UploadState.UPLOADING,
@@ -149,15 +163,16 @@ class UploadWorker(
                         batchId = createdBatch.batchId,
                         uploadId = presigned.uploadId,
                         objectKey = presigned.objectKey,
-                        presignedUrl = presigned.uploadUrl,
+                        presignedUrl = targetUrl,
                         presignedHeadersJson = headersJson,
                         expiresAt = presigned.expiresAt,
                         state = UploadState.UPLOADING,
                     )
                     presignedByItemId[item.id] = presigned
+                    isLocalByItemId[item.id] = isLocalItem
                 }
 
-                val semaphore = Semaphore(concurrency)
+                val semaphore = Semaphore(batchConcurrency)
                 val uploadedIds = mutableListOf<String>()
                 val lock = Any()
 
@@ -166,9 +181,47 @@ class UploadWorker(
                         async(Dispatchers.IO) {
                             val item = itemById[origItem.id] ?: return@async
                             val initialPresigned = presignedByItemId[origItem.id] ?: return@async
+                            val isLocalItem = isLocalByItemId[origItem.id] == true
                             semaphore.withPermit {
                                 val latest = dao.getById(item.id)
                                 if (isStopped || latest?.state == UploadState.CANCELLED) {
+                                    return@withPermit
+                                }
+
+                                if (isLocalItem) {
+                                    val staged = uploadSingleToLocalStaging(
+                                        item = item,
+                                        presigned = initialPresigned,
+                                        container = container,
+                                        onProgress = { uploaded ->
+                                            dao.updateProgress(item.id, uploaded, System.currentTimeMillis())
+                                        },
+                                    )
+                                    val completedSoFar = doneCount.incrementAndGet()
+                                    if (staged) {
+                                        dao.markVerificationResult(
+                                            id = item.id,
+                                            state = UploadState.COMPLETED,
+                                            error = null,
+                                            gallerySyncError = null,
+                                            updatedAt = System.currentTimeMillis(),
+                                        )
+                                        setForegroundSafely(
+                                            createForegroundInfo(
+                                                completedSoFar,
+                                                totalCount,
+                                                "Staged $completedSoFar/$totalCount photos",
+                                            ),
+                                        )
+                                    } else {
+                                        setForegroundSafely(
+                                            createForegroundInfo(
+                                                completedSoFar,
+                                                totalCount,
+                                                "Processed $completedSoFar/$totalCount photos",
+                                            ),
+                                        )
+                                    }
                                     return@withPermit
                                 }
 
@@ -289,6 +342,7 @@ class UploadWorker(
         api: dev.photovault.app.core.network.PhotoVaultApiClient,
         dao: dev.photovault.app.core.db.UploadQueueDao,
         initialChunk: List<UploadQueueEntity>,
+        useLocalStaging: Boolean,
         doneCount: AtomicInteger,
     ): BatchCreateResult {
         val remaining = initialChunk.toMutableList()
@@ -304,7 +358,10 @@ class UploadWorker(
             try {
                 return BatchCreateResult.Success(
                     remainingItems = remaining.toList(),
-                    response = api.createUploadBatch(createReq),
+                    response = api.createUploadBatch(
+                        files = createReq,
+                        uploadMode = if (useLocalStaging) "local" else null,
+                    ),
                 )
             } catch (e: ApiException) {
                 if (e.isUnauthorized) {
@@ -429,17 +486,104 @@ class UploadWorker(
         }
     }
 
-    private fun executePut(
+    private suspend fun uploadSingleToLocalStaging(
         item: UploadQueueEntity,
         presigned: PresignedFile,
         container: dev.photovault.app.AppContainer,
         onProgress: suspend (Long) -> Unit,
-    ) {
+    ): Boolean {
         val dao = container.database.uploadQueueDao()
+        val localPath = presigned.localUploadUrl
+        if (localPath.isNullOrBlank()) {
+            dao.updateStateAndProgress(
+                item.id,
+                UploadState.FAILED,
+                0L,
+                "Local staging upload URL missing from server response.",
+                System.currentTimeMillis(),
+            )
+            return false
+        }
+
+        return try {
+            for (attempt in 0..MAX_LOCAL_STAGING_429_RETRIES) {
+                val latest = dao.getById(item.id)
+                if (isStopped || latest?.state == UploadState.CANCELLED) {
+                    dao.cancelItem(item.id, System.currentTimeMillis())
+                    return false
+                }
+                val body = createStreamBody(item, dao, onProgress)
+                val request = container.apiClient.buildLocalStagingPutRequest(
+                    localUploadPath = localPath,
+                    body = body,
+                    contentType = item.mimeType,
+                )
+                val retryWaitMs = container.apiClient.localStagingHttpClient.newCall(request).execute().use { response ->
+                    if (response.isSuccessful) {
+                        return true
+                    }
+                    if (response.code == 429 && attempt < MAX_LOCAL_STAGING_429_RETRIES) {
+                        val headerSec = response.header("Retry-After")?.trim()?.toLongOrNull()
+                        val baseWaitMs = if (headerSec != null && headerSec > 0L) {
+                            (headerSec * 1000L).coerceIn(250L, 10_000L)
+                        } else {
+                            2_000L
+                        }
+                        return@use (baseWaitMs + attempt * 500L).coerceAtMost(10_000L)
+                    }
+                    val rawBody = response.body?.string().orEmpty()
+                    val (_, message) = container.apiClient.parseErrorEnvelope(rawBody, response.code)
+                    if (response.code == 401) {
+                        container.apiClient.notifyUnauthorized()
+                    }
+                    dao.updateStateAndProgress(
+                        item.id,
+                        UploadState.FAILED,
+                        0L,
+                        if (response.code == 401) "Session expired. Please sign in again." else message,
+                        System.currentTimeMillis(),
+                    )
+                    return false
+                }
+                dao.updateProgress(item.id, 0L, System.currentTimeMillis())
+                delay(retryWaitMs)
+            }
+            false
+        } catch (e: IOException) {
+            val latest = dao.getById(item.id)
+            if (isStopped || latest?.state == UploadState.CANCELLED) {
+                dao.cancelItem(item.id, System.currentTimeMillis())
+                return false
+            }
+            dao.updateStateAndProgress(
+                item.id,
+                UploadState.FAILED,
+                0L,
+                e.message ?: "Network error uploading to local staging server.",
+                System.currentTimeMillis(),
+            )
+            false
+        } catch (e: Exception) {
+            dao.updateStateAndProgress(
+                item.id,
+                UploadState.FAILED,
+                0L,
+                e.message ?: "Unexpected local staging upload error.",
+                System.currentTimeMillis(),
+            )
+            false
+        }
+    }
+
+    private fun createStreamBody(
+        item: UploadQueueEntity,
+        dao: dev.photovault.app.core.db.UploadQueueDao,
+        onProgress: suspend (Long) -> Unit,
+    ): OriginalStreamBody {
         val uri = Uri.parse(item.contentUri)
         var lastCancelCheckMs = 0L
         var cachedCancelled = false
-        val body = OriginalStreamBody(
+        return OriginalStreamBody(
             context = applicationContext,
             uri = uri,
             mimeType = item.mimeType,
@@ -459,6 +603,16 @@ class UploadWorker(
                 cachedCancelled
             },
         )
+    }
+
+    private fun executePut(
+        item: UploadQueueEntity,
+        presigned: PresignedFile,
+        container: dev.photovault.app.AppContainer,
+        onProgress: suspend (Long) -> Unit,
+    ) {
+        val dao = container.database.uploadQueueDao()
+        val body = createStreamBody(item, dao, onProgress)
 
         val requestBuilder = Request.Builder()
             .url(presigned.uploadUrl)
@@ -538,6 +692,8 @@ class UploadWorker(
     companion object {
         const val NOTIFICATION_CHANNEL_ID = "photo_vault_uploads"
         const val NOTIFICATION_ID = 4102
+        const val DEFAULT_LOCAL_STAGING_CONCURRENCY = 2
+        const val MAX_LOCAL_STAGING_429_RETRIES = 6
 
         private val BATCH_FILE_ERROR_REGEX = Regex("""^file\[(\d+)]:\s*(.+)$""")
 

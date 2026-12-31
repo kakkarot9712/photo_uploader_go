@@ -1,8 +1,13 @@
-import type { PresignedFile } from '../../types/api';
+import type { ApiErrorEnvelope, PresignedFile } from '../../types/api';
 
 export interface PutUploadCallbacks {
   onProgress: (loaded: number, total: number) => void;
   signal?: AbortSignal;
+}
+
+export interface LocalStagingUploadOptions extends PutUploadCallbacks {
+  token?: string | null;
+  csrfToken?: string | null;
 }
 
 export class UploadCancelledError extends Error {
@@ -15,13 +20,25 @@ export class UploadCancelledError extends Error {
 export class UploadHttpError extends Error {
   readonly status: number;
   readonly isExpired: boolean;
+  readonly retryAfterMs?: number;
 
-  constructor(message: string, status: number, isExpired = false) {
+  constructor(message: string, status: number, isExpired = false, retryAfterMs?: number) {
     super(message);
     this.name = 'UploadHttpError';
     this.status = status;
     this.isExpired = isExpired;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+export function parseRetryAfterMs(headerValue: string | null | undefined, fallbackMs = 2000): number {
+  if (!headerValue) return fallbackMs;
+  const trimmed = headerValue.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(15_000, Math.max(250, Math.round(seconds * 1000)));
+  }
+  return fallbackMs;
 }
 
 export function isPresignedExpired(expiresAtIso?: string, skewMs = 15_000): boolean {
@@ -116,6 +133,102 @@ export function putFileToPresignedUrl(
     };
 
     // Pass the raw File object directly so the browser streams it from disk without ArrayBuffer copying.
+    xhr.send(file);
+  });
+}
+
+/**
+ * Streams a raw File directly to the Photo Vault backend local-first staging endpoint
+ * (`PUT /api/v1/uploads/batches/{batchId}/items/{uploadId}/content`) using XMLHttpRequest
+ * for accurate progress without buffering the file in JS memory or re-encoding bytes.
+ */
+export function putFileToLocalStaging(
+  file: File,
+  url: string,
+  contentType: string,
+  { token, csrfToken, onProgress, signal }: LocalStagingUploadOptions,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new UploadCancelledError());
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url, true);
+    xhr.setRequestHeader('Content-Type', contentType || file.type || 'application/octet-stream');
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
+    if (csrfToken) {
+      xhr.setRequestHeader('X-CSRF-Token', csrfToken);
+    }
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new UploadCancelledError());
+    };
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        onProgress(event.loaded, event.total);
+      } else {
+        onProgress(event.loaded, file.size);
+      }
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(file.size, file.size);
+        resolve();
+        return;
+      }
+      let message = `Local staging rejected upload (HTTP ${xhr.status}).`;
+      if (xhr.responseText) {
+        try {
+          const payload = JSON.parse(xhr.responseText) as Partial<ApiErrorEnvelope>;
+          if (payload?.error?.message) {
+            message = payload.error.message;
+          }
+        } catch {
+          // Non-JSON error response; keep HTTP status message.
+        }
+      }
+      const retryAfterMs =
+        xhr.status === 429
+          ? parseRetryAfterMs(
+              typeof xhr.getResponseHeader === 'function'
+                ? xhr.getResponseHeader('Retry-After')
+                : null,
+            )
+          : undefined;
+      reject(new UploadHttpError(message, xhr.status, false, retryAfterMs));
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(
+        new UploadHttpError(
+          'Network error uploading to local staging server. Check that your server is reachable and retry.',
+          0,
+          false,
+        ),
+      );
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      reject(new UploadCancelledError());
+    };
+
+    // Pass the raw File object directly so the browser streams original bytes from disk.
     xhr.send(file);
   });
 }

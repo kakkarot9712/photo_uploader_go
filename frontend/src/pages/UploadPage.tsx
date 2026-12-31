@@ -306,6 +306,19 @@ export function UploadPage() {
 
   const maxSizeMb = meta ? Math.round(meta.maxUploadSizeBytes / (1024 * 1024)) : 100;
 
+  const localStagingEnabled = meta?.localStagingEnabled === true;
+  const effectiveConcurrency = localStagingEnabled
+    ? Math.max(
+        1,
+        Math.min(
+          concurrency,
+          meta?.localStagingMaxConcurrent && meta.localStagingMaxConcurrent > 0
+            ? meta.localStagingMaxConcurrent
+            : 2,
+        ),
+      )
+    : concurrency;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
@@ -314,7 +327,9 @@ export function UploadPage() {
             Upload Photos
           </h1>
           <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
-            Direct to Cloudflare R2 • Originals &amp; EXIF preserved • {concurrency} simultaneous
+            {localStagingEnabled
+              ? `Local-first staging → Immich & R2 • Originals & EXIF preserved • ${effectiveConcurrency} simultaneous`
+              : `Direct to Cloudflare R2 • Originals & EXIF preserved • ${effectiveConcurrency} simultaneous`}
           </p>
         </div>
         {counts.queued > 0 && !isRunning && (
@@ -638,7 +653,7 @@ export function UploadPage() {
                 </Button>
               )}
               {!isRunning && (counts.failed > 0 || counts.cancelled > 0) && (
-                <Button size="sm" variant="secondary" onClick={() => void retryFailed(concurrency)}>
+                <Button size="sm" variant="secondary" onClick={() => void retryFailed(concurrency, meta)}>
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                   Retry failed ({counts.failed + counts.cancelled})
                 </Button>
@@ -719,7 +734,11 @@ export function UploadPage() {
         <EmptyState
           icon={<UploadCloud className="h-6 w-6" aria-hidden="true" />}
           title="No photos queued"
-          description="Select photos, choose a folder, or drag folders into the dropzone above to upload originals directly to Cloudflare R2."
+          description={
+            localStagingEnabled
+              ? 'Select photos, choose a folder, or drag folders into the dropzone above to stage originals locally for Immich and background R2 sync.'
+              : 'Select photos, choose a folder, or drag folders into the dropzone above to upload originals directly to Cloudflare R2.'
+          }
         />
       ) : viewMode === 'gallery' ? (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
@@ -730,7 +749,10 @@ export function UploadPage() {
                 : item.size > 0
                   ? Math.min(100, Math.round((item.loaded / item.size) * 100))
                   : 0;
-            const badge = STATE_BADGE[item.state];
+            const badge =
+              item.state === 'completed' && item.uploadMode === 'local'
+                ? { tone: 'success' as const, label: 'Staged' }
+                : STATE_BADGE[item.state];
 
             return (
               <Card key={item.id} className="overflow-hidden">
@@ -756,7 +778,7 @@ export function UploadPage() {
                       <button
                         type="button"
                         aria-label={`Retry ${item.file.name}`}
-                        onClick={() => void retryItem(item.id, concurrency)}
+                        onClick={() => void retryItem(item.id, concurrency, meta)}
                         className="flex h-7 w-7 items-center justify-center rounded-full bg-sky-600/90 text-white backdrop-blur transition-colors hover:bg-sky-600"
                       >
                         <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -839,7 +861,10 @@ export function UploadPage() {
                 : item.size > 0
                   ? Math.min(100, Math.round((item.loaded / item.size) * 100))
                   : 0;
-            const badge = STATE_BADGE[item.state];
+            const badge =
+              item.state === 'completed' && item.uploadMode === 'local'
+                ? { tone: 'success' as const, label: 'Staged' }
+                : STATE_BADGE[item.state];
 
             return (
               <div key={item.id} className="p-4">
@@ -906,7 +931,7 @@ export function UploadPage() {
                         size="sm"
                         variant="secondary"
                         aria-label={`Retry ${item.file.name}`}
-                        onClick={() => void retryItem(item.id, concurrency)}
+                        onClick={() => void retryItem(item.id, concurrency, meta)}
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
                         Retry

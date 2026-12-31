@@ -253,6 +253,14 @@ func (s *Service) LocalStagingEnabled() bool {
 	return s.stagingMgr != nil
 }
 
+// LocalStagingMaxConcurrent returns the server's concurrent staging upload limit, or 0 if disabled.
+func (s *Service) LocalStagingMaxConcurrent() int {
+	if s.stagingMgr == nil {
+		return 0
+	}
+	return s.stagingMgr.MaxConcurrent()
+}
+
 // Policy returns a copy of the upload policy configuration.
 func (s *Service) Policy() Config {
 	mimes := make([]string, len(s.cfg.AllowedMIMETypes))

@@ -77,6 +77,15 @@ class PhotoVaultApiClient(
         .addInterceptor(SafeLoggingInterceptor(debugLogging, "PhotoVaultR2"))
         .build()
 
+    /** Streaming client for authenticated backend local-first staging PUTs (matches 15m server deadline). */
+    val localStagingHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(900, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .addInterceptor(SafeLoggingInterceptor(debugLogging, "PhotoVaultStaging"))
+        .build()
+
     private val _backendReachable = MutableStateFlow(true)
     val backendReachable: StateFlow<Boolean> = _backendReachable.asStateFlow()
 
@@ -107,13 +116,77 @@ class PhotoVaultApiClient(
     suspend fun getMeta(): AppMetaResponse =
         request("GET", "/api/v1/meta", AppMetaResponse.serializer())
 
-    suspend fun createUploadBatch(files: List<CreateFileRequest>): CreateBatchResponse =
+    suspend fun createUploadBatch(
+        files: List<CreateFileRequest>,
+        uploadMode: String? = null,
+    ): CreateBatchResponse =
         request(
             method = "POST",
             path = "/api/v1/uploads/batches",
             serializer = CreateBatchResponse.serializer(),
-            bodyJson = json.encodeToString(CreateBatchRequest.serializer(), CreateBatchRequest(files)),
+            bodyJson = json.encodeToString(CreateBatchRequest.serializer(), CreateBatchRequest(files, uploadMode)),
         )
+
+    /** Builds an authenticated, CSRF-protected PUT request for local-first staging uploads. */
+    fun buildLocalStagingPutRequest(
+        localUploadPath: String,
+        body: okhttp3.RequestBody,
+        contentType: String,
+    ): Request {
+        val base = UploadPolicy.normalizeBaseUrl(authProvider.baseUrl())
+        if (base.isEmpty()) {
+            throw ApiException(
+                message = "Please configure your Photo Vault server URL.",
+                status = 0,
+                code = "missing_server_url",
+                isNetworkError = true,
+            )
+        }
+        val fullUrl = if (localUploadPath.startsWith("http://") || localUploadPath.startsWith("https://")) {
+            localUploadPath
+        } else {
+            "$base${if (localUploadPath.startsWith("/")) localUploadPath else "/$localUploadPath"}"
+        }
+        val httpUrl = fullUrl.toHttpUrlOrNull()
+            ?: throw ApiException("Invalid server URL: $base", 0, "invalid_url", isNetworkError = true)
+
+        val builder = Request.Builder()
+            .url(httpUrl)
+            .header("Cache-Control", "no-store")
+            .header("Content-Type", contentType.ifBlank { "application/octet-stream" })
+            .put(body)
+
+        val token = authProvider.sessionToken()
+        if (!token.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $token")
+        }
+        val csrf = authProvider.csrfToken()
+        if (!csrf.isNullOrBlank()) {
+            builder.header("X-CSRF-Token", csrf)
+        }
+        return builder.build()
+    }
+
+    internal fun parseErrorEnvelope(rawBody: String, statusCode: Int): Pair<String, String> {
+        var code = "request_failed"
+        var message = "Request failed ($statusCode)."
+        if (rawBody.isNotBlank()) {
+            try {
+                val env = json.decodeFromString(ApiErrorEnvelope.serializer(), rawBody)
+                if (env.error != null) {
+                    code = env.error.code
+                    message = env.error.message
+                }
+            } catch (_: Exception) {
+                // Non-JSON error body
+            }
+        }
+        return code to message
+    }
+
+    internal fun notifyUnauthorized() {
+        authProvider.onUnauthorized()
+    }
 
     suspend fun getUploadBatch(batchId: String): BatchStatusView =
         request("GET", "/api/v1/uploads/batches/${enc(batchId)}", BatchStatusView.serializer())
@@ -261,19 +334,7 @@ class PhotoVaultApiClient(
         response.use { resp ->
             val rawBody = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                var code = "request_failed"
-                var message = "Request failed (${resp.code})."
-                if (rawBody.isNotBlank()) {
-                    try {
-                        val env = json.decodeFromString(ApiErrorEnvelope.serializer(), rawBody)
-                        if (env.error != null) {
-                            code = env.error.code
-                            message = env.error.message
-                        }
-                    } catch (_: Exception) {
-                        // Non-JSON error body
-                    }
-                }
+                val (code, message) = parseErrorEnvelope(rawBody, resp.code)
                 if (resp.code == 401 && !skipAuthCallback) {
                     authProvider.onUnauthorized()
                 }

@@ -408,7 +408,11 @@ fun UploadScreen(
                 EmptyStateView(
                     icon = Icons.Outlined.CloudUpload,
                     title = "Queue is empty",
-                    subtitle = "Pick original photos from your gallery to stream directly to Cloudflare R2 in the background.",
+                    subtitle = if (meta?.localStagingEnabled == true) {
+                        "Pick original photos from your gallery to stage locally for Immich and background R2 sync."
+                    } else {
+                        "Pick original photos from your gallery to stream directly to Cloudflare R2 in the background."
+                    },
                     actionLabel = "Open gallery picker",
                     onAction = onOpenGalleryPicker,
                     modifier = Modifier.weight(1f),

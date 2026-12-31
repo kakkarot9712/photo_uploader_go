@@ -146,6 +146,9 @@ func (m *Manager) StagingPath() string { return m.stagingPath }
 // TempPath returns the configured clean temp root directory.
 func (m *Manager) TempPath() string { return m.tempPath }
 
+// MaxConcurrent returns the maximum number of simultaneous local staging writes allowed.
+func (m *Manager) MaxConcurrent() int { return m.maxConcurrent }
+
 // EnsureDirs creates staging and temp directories and verifies they reside on
 // the same filesystem so os.Rename publishes atomically without EXDEV.
 func (m *Manager) EnsureDirs() error {
