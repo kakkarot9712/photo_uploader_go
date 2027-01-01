@@ -389,13 +389,27 @@ func (c *RcloneClient) Forget(ctx context.Context, objectKeys []string) error {
 // missing from the VFS cache are resolved via their nearest cached ancestor.
 // When objectKeys is empty (e.g. a manual full scan), the full VFS is refreshed recursively.
 func (c *RcloneClient) Refresh(ctx context.Context, objectKeys []string) error {
+	return c.refreshWithClient(ctx, c.httpClient, objectKeys)
+}
+
+// WarmCache performs a full recursive rclone VFS directory cache refresh using a
+// longer HTTP client timeout suited for cold-start warming after a server reboot.
+func (c *RcloneClient) WarmCache(ctx context.Context) error {
+	warmClient := *c.httpClient
+	if warmClient.Timeout < 3*time.Minute {
+		warmClient.Timeout = 3 * time.Minute
+	}
+	return c.refreshWithClient(ctx, &warmClient, nil)
+}
+
+func (c *RcloneClient) refreshWithClient(ctx context.Context, httpClient *http.Client, objectKeys []string) error {
 	vfsName, err := c.resolveVFSForOperation(ctx)
 	if err != nil {
 		return err
 	}
 
 	if len(objectKeys) == 0 {
-		results, err := c.postRefresh(ctx, vfsName, nil, true)
+		results, err := c.postRefreshWithClient(ctx, httpClient, vfsName, nil, true)
 		if err != nil {
 			return err
 		}
@@ -407,7 +421,7 @@ func (c *RcloneClient) Refresh(ctx context.Context, objectKeys []string) error {
 	}
 
 	dirs := uniqueDirs(objectKeys, c.r2Prefix)
-	results, err := c.postRefresh(ctx, vfsName, dirs, false)
+	results, err := c.postRefreshWithClient(ctx, httpClient, vfsName, dirs, false)
 	if err != nil {
 		return err
 	}
@@ -444,6 +458,10 @@ func (c *RcloneClient) Refresh(ctx context.Context, objectKeys []string) error {
 }
 
 func (c *RcloneClient) postRefresh(ctx context.Context, vfsName string, dirs []string, recursive bool) (map[string]string, error) {
+	return c.postRefreshWithClient(ctx, c.httpClient, vfsName, dirs, recursive)
+}
+
+func (c *RcloneClient) postRefreshWithClient(ctx context.Context, httpClient *http.Client, vfsName string, dirs []string, recursive bool) (map[string]string, error) {
 	payload := map[string]any{
 		"fs": vfsName,
 	}
@@ -453,7 +471,7 @@ func (c *RcloneClient) postRefresh(ctx context.Context, vfsName string, dirs []s
 	if len(dirs) > 0 {
 		setDirParams(payload, dirs)
 	}
-	respBody, err := c.post(ctx, "/vfs/refresh", payload)
+	respBody, err := c.postWithClient(ctx, httpClient, "/vfs/refresh", payload)
 	if err != nil {
 		return nil, fmt.Errorf("rclone vfs/refresh for %q: %w", vfsName, err)
 	}
@@ -713,6 +731,10 @@ func isOctalDigit(c byte) bool {
 }
 
 func (c *RcloneClient) post(ctx context.Context, endpoint string, payload map[string]any) ([]byte, error) {
+	return c.postWithClient(ctx, c.httpClient, endpoint, payload)
+}
+
+func (c *RcloneClient) postWithClient(ctx context.Context, httpClient *http.Client, endpoint string, payload map[string]any) ([]byte, error) {
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -726,7 +748,7 @@ func (c *RcloneClient) post(ctx context.Context, endpoint string, payload map[st
 		req.SetBasicAuth(c.username, c.password)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

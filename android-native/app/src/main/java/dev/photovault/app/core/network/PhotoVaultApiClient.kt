@@ -7,6 +7,7 @@ import dev.photovault.app.core.model.CompleteBatchResponse
 import dev.photovault.app.core.model.CreateBatchRequest
 import dev.photovault.app.core.model.CreateBatchResponse
 import dev.photovault.app.core.model.CreateFileRequest
+import dev.photovault.app.core.model.DashboardSnapshot
 import dev.photovault.app.core.model.DeleteFolderResponse
 import dev.photovault.app.core.model.DeletePhotoResponse
 import dev.photovault.app.core.model.DownloadPhotoResponse
@@ -38,6 +39,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -95,6 +99,14 @@ class PhotoVaultApiClient(
     private val longActionHttpClient: OkHttpClient = apiHttpClient.newBuilder()
         .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    /** WebSocket client with no read timeout and periodic pings for live dashboard updates. */
+    private val wsHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val _backendReachable = MutableStateFlow(true)
@@ -312,6 +324,61 @@ class PhotoVaultApiClient(
 
     suspend fun triggerGalleryScan(): GalleryScanResponse =
         request("POST", "/api/v1/gallery/scan", GalleryScanResponse.serializer())
+
+    /**
+     * Opens an authenticated WebSocket stream to `/api/v1/dashboard/ws` for instant,
+     * low-latency dashboard updates without repeated REST polling.
+     */
+    fun openDashboardWebSocket(
+        onSnapshot: (DashboardSnapshot) -> Unit,
+        onConnectedChange: (Boolean) -> Unit,
+        onClosedOrFailure: (Throwable?) -> Unit,
+    ): WebSocket? {
+        val base = UploadPolicy.normalizeBaseUrl(authProvider.baseUrl())
+        val token = authProvider.sessionToken()
+        if (base.isEmpty() || token.isNullOrBlank()) {
+            onConnectedChange(false)
+            return null
+        }
+        val wsBase = when {
+            base.startsWith("https://", ignoreCase = true) -> "wss://" + base.substring(8)
+            base.startsWith("http://", ignoreCase = true) -> "ws://" + base.substring(7)
+            else -> return null
+        }
+        val url = "$wsBase/api/v1/dashboard/ws"
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
+            .header("Cache-Control", "no-store")
+            .build()
+        return wsHttpClient.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    _backendReachable.value = true
+                    onConnectedChange(true)
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    runCatching { json.decodeFromString(DashboardSnapshot.serializer(), text) }
+                        .onSuccess { onSnapshot(it) }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    onConnectedChange(false)
+                    onClosedOrFailure(null)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    onConnectedChange(false)
+                    if (response?.code == 401) {
+                        authProvider.onUnauthorized()
+                    }
+                    onClosedOrFailure(t)
+                }
+            },
+        )
+    }
 
     private suspend fun <T> request(
         method: String,

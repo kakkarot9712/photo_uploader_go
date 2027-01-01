@@ -22,13 +22,14 @@ type Dependencies struct {
 	AuthSvc            *auth.Service
 	CORSAllowedOrigins []string
 
-	Auth    *handler.AuthHandler
-	Uploads *handler.UploadHandler
-	Photos  *handler.PhotoHandler
-	Storage *handler.StorageHandler
-	Gallery *handler.GalleryHandler
-	Meta    *handler.MetaHandler
-	Health  *handler.HealthHandler
+	Auth        *handler.AuthHandler
+	Uploads     *handler.UploadHandler
+	Photos      *handler.PhotoHandler
+	Storage     *handler.StorageHandler
+	Gallery     *handler.GalleryHandler
+	DashboardWS *handler.DashboardWSHandler
+	Meta        *handler.MetaHandler
+	Health      *handler.HealthHandler
 }
 
 // NewHandler constructs the root http.Handler with all routes and middleware applied.
@@ -69,6 +70,11 @@ func NewHandler(deps Dependencies) http.Handler {
 	// Gallery synchronization
 	mux.Handle("POST /api/v1/gallery/scan", requireAuth(http.HandlerFunc(deps.Gallery.Scan)))
 	mux.Handle("GET /api/v1/gallery/status", requireAuth(http.HandlerFunc(deps.Gallery.Status)))
+
+	// Live dashboard WebSocket stream (performs its own Bearer / subprotocol auth before upgrade)
+	if deps.DashboardWS != nil {
+		mux.Handle("GET /api/v1/dashboard/ws", deps.DashboardWS)
+	}
 
 	// App metadata & upload policy limits
 	if deps.Meta != nil {

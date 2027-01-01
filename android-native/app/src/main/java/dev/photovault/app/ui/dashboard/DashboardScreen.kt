@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -65,15 +66,21 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.photovault.app.AppContainer
+import dev.photovault.app.core.model.CacheWarmStatus
 import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.ui.components.BadgeTone
 import dev.photovault.app.ui.components.ConfirmDeleteDialog
 import dev.photovault.app.ui.components.ErrorBanner
 import dev.photovault.app.ui.components.StatusBadge
 import dev.photovault.app.ui.theme.PhotoVaultTheme
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.WebSocket
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -101,26 +108,107 @@ fun DashboardScreen(
     var confirmFlushStaging by remember { mutableStateOf(false) }
     var flushingStaging by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var wsConnected by remember { mutableStateOf(false) }
+    var cacheWarmStatus by remember { mutableStateOf<CacheWarmStatus?>(null) }
+    var activeWebSocket by remember { mutableStateOf<WebSocket?>(null) }
 
     fun refreshAll(forceUsage: Boolean = false) {
         if (loading) return
         loading = true
         errorMessage = null
+        activeWebSocket?.send("""{"type":"refresh"}""")
         scope.launch {
-            val metaRes = container.metaRepository.refresh()
-            val usageRes = container.storageRepository.refresh(forceRefresh = forceUsage)
-            val galRes = container.gallerySyncRepository.refresh()
-            container.storageRepository.refreshStaging()
-            val firstErr = metaRes.exceptionOrNull() ?: usageRes.exceptionOrNull() ?: galRes.exceptionOrNull()
-            if (firstErr != null) {
-                errorMessage = firstErr.message ?: "Failed to load dashboard data."
+            coroutineScope {
+                val metaDef = async { container.metaRepository.refresh() }
+                val usageDef = async { container.storageRepository.refresh(forceRefresh = forceUsage) }
+                val galDef = async { container.gallerySyncRepository.refresh() }
+                val stagingDef = async { container.storageRepository.refreshStaging() }
+                val metaRes = metaDef.await()
+                val usageRes = usageDef.await()
+                val galRes = galDef.await()
+                stagingDef.await()
+                val firstErr = metaRes.exceptionOrNull() ?: usageRes.exceptionOrNull() ?: galRes.exceptionOrNull()
+                if (firstErr != null && !wsConnected) {
+                    errorMessage = firstErr.message ?: "Failed to load dashboard data."
+                }
             }
             loading = false
         }
     }
 
+    // Load metadata once in background without blocking WebSocket snapshots.
     LaunchedEffect(Unit) {
-        refreshAll(forceUsage = false)
+        if (meta == null) {
+            container.metaRepository.refresh()
+        }
+    }
+
+    // Maintain a live authenticated WebSocket stream while the Dashboard is on screen.
+    // Falls back to one parallel REST load only if the WebSocket fails to connect.
+    DisposableEffect(Unit) {
+        var disposed = false
+        var fallbackLoaded = false
+        var currentSocket: WebSocket? = null
+
+        val supervisorJob = scope.launch {
+            var retryMs = 2_000L
+            while (!disposed) {
+                var closed = false
+                val socket = container.apiClient.openDashboardWebSocket(
+                    onSnapshot = { snap ->
+                        snap.usage?.let { container.storageRepository.applyUsage(it) }
+                        snap.gallery?.let { container.gallerySyncRepository.applyStatus(it) }
+                        snap.staging?.let { container.storageRepository.applyStaging(it) }
+                        snap.cacheWarm?.let { cacheWarmStatus = it }
+                        errorMessage = null
+                        retryMs = 2_000L
+                    },
+                    onConnectedChange = { connected ->
+                        wsConnected = connected
+                        if (connected) {
+                            errorMessage = null
+                            retryMs = 2_000L
+                        }
+                    },
+                    onClosedOrFailure = { err ->
+                        closed = true
+                        if (!disposed && !fallbackLoaded && err != null) {
+                            fallbackLoaded = true
+                            refreshAll(forceUsage = false)
+                        }
+                    },
+                )
+                currentSocket = socket
+                activeWebSocket = socket
+                if (socket == null) {
+                    if (!fallbackLoaded) {
+                        fallbackLoaded = true
+                        refreshAll(forceUsage = false)
+                    }
+                    delay(retryMs)
+                    retryMs = (retryMs * 2).coerceAtMost(10_000L)
+                    continue
+                }
+                while (!disposed && !closed) {
+                    delay(500L)
+                }
+                currentSocket?.cancel()
+                currentSocket = null
+                activeWebSocket = null
+                if (!disposed) {
+                    delay(retryMs)
+                    retryMs = (retryMs * 2).coerceAtMost(10_000L)
+                }
+            }
+        }
+
+        onDispose {
+            disposed = true
+            supervisorJob.cancel()
+            currentSocket?.close(1000, "Dashboard closed")
+            activeWebSocket = null
+            wsConnected = false
+        }
     }
 
     val immichUrl = remember(settings.immichUrlOverride, meta?.immichPublicUrl) {
@@ -142,9 +230,11 @@ fun DashboardScreen(
                     Column {
                         Text("Photo Vault", fontWeight = FontWeight.Bold)
                         Text(
-                            text = "Signed in as $username",
+                            text = if (wsConnected) "Signed in as $username • Live" else "Signed in as $username",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 },
@@ -292,15 +382,20 @@ fun DashboardScreen(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f),
+                            ) {
                                 Icon(Icons.Outlined.Sync, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     "Immich Gallery Sync",
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             StatusBadge(label = badgeLabel, tone = badgeTone)
@@ -312,6 +407,15 @@ fun DashboardScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        val cw = cacheWarmStatus
+                        if (cw != null && cw.state == "warming") {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Warming external library cache in background…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                         if (!gs?.lastError.isNullOrBlank()) {
                             Spacer(Modifier.height(6.dp))
                             Text(

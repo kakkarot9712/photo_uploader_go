@@ -244,9 +244,13 @@ type Service struct {
 
 	quotaMu sync.Mutex
 
-	cacheMu     sync.Mutex
-	cachedUsage *storage.UsageStats
-	cachedAt    time.Time
+	cacheMu          sync.Mutex
+	cachedUsage      *storage.UsageStats
+	cachedAt         time.Time
+	usageRefreshing  bool
+	stagingCached    *StagingStatusResponse
+	stagingCachedAt  time.Time
+	onUsageRefreshed func()
 }
 
 // NewService constructs a new upload Service.
@@ -279,6 +283,110 @@ func NewService(
 // SetClock overrides the time source (used in tests).
 func (s *Service) SetClock(fn func() time.Time) {
 	s.now = fn
+}
+
+// SetOnUsageRefreshed registers an optional callback invoked after a background
+// R2 usage refresh completes (used to push updated dashboard WebSocket frames).
+func (s *Service) SetOnUsageRefreshed(fn func()) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	s.onUsageRefreshed = fn
+}
+
+// GetCachedUsageSnapshot returns the cached UsageReport immediately without
+// blocking on R2 WAN calls, and triggers at most one background refresh when the
+// cache is empty or stale. If no cached snapshot exists yet, returns nil and
+// starts the background refresh immediately.
+func (s *Service) GetCachedUsageSnapshot(ctx context.Context) *UsageReport {
+	now := s.now()
+	s.cacheMu.Lock()
+	hasCached := s.cachedUsage != nil
+	fresh := hasCached && now.Sub(s.cachedAt) < s.cfg.UsageCacheTTL
+	var cachedCopy storage.UsageStats
+	var cachedAt time.Time
+	if hasCached {
+		cachedCopy = *s.cachedUsage
+		cachedAt = s.cachedAt
+	}
+	shouldRefresh := !fresh && !s.usageRefreshing
+	if shouldRefresh {
+		s.usageRefreshing = true
+	}
+	s.cacheMu.Unlock()
+
+	if shouldRefresh {
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			stats, err := s.objectStore.CalculateUsage(bgCtx)
+			s.cacheMu.Lock()
+			s.usageRefreshing = false
+			cb := s.onUsageRefreshed
+			if err == nil && stats != nil {
+				s.cachedUsage = stats
+				s.cachedAt = s.now()
+			}
+			s.cacheMu.Unlock()
+			if err != nil {
+				s.logger.Debug("background storage usage refresh failed", slog.String("error", err.Error()))
+				return
+			}
+			if cb != nil {
+				cb()
+			}
+		}()
+	}
+
+	if !hasCached {
+		return nil
+	}
+	reserved, _ := s.store.ReservedBytes(ctx, now)
+	pendingCount, _ := s.store.CountPendingItems(ctx, now)
+	remaining := s.cfg.MaxStorageBytes - cachedCopy.TotalBytes - reserved
+	if remaining < 0 {
+		remaining = 0
+	}
+	return &UsageReport{
+		TotalBytes:         cachedCopy.TotalBytes,
+		ObjectCount:        cachedCopy.ObjectCount,
+		QuotaBytes:         s.cfg.MaxStorageBytes,
+		RemainingBytes:     remaining,
+		ReservedBytes:      reserved,
+		PendingUploadCount: pendingCount,
+		CachedAt:           cachedAt,
+	}
+}
+
+// GetStagingStatsCached returns staging stats cached briefly (3s) so frequent
+// dashboard WebSocket broadcasts avoid repeatedly walking /mnt/photo-staging.
+func (s *Service) GetStagingStatsCached(ctx context.Context) (*StagingStatusResponse, error) {
+	now := s.now()
+	s.cacheMu.Lock()
+	if s.stagingCached != nil && now.Sub(s.stagingCachedAt) < 3*time.Second {
+		cp := *s.stagingCached
+		s.cacheMu.Unlock()
+		return &cp, nil
+	}
+	s.cacheMu.Unlock()
+
+	resp, err := s.GetStagingStats(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.cacheMu.Lock()
+	cp := *resp
+	s.stagingCached = &cp
+	s.stagingCachedAt = now
+	s.cacheMu.Unlock()
+	return resp, nil
+}
+
+// InvalidateStagingCache clears the short-lived staging stats cache.
+func (s *Service) InvalidateStagingCache() {
+	s.cacheMu.Lock()
+	s.stagingCached = nil
+	s.stagingCachedAt = time.Time{}
+	s.cacheMu.Unlock()
 }
 
 // SetLocalStaging attaches the local-first staging manager and background pipeline worker.
@@ -348,6 +456,7 @@ func (s *Service) FlushStaging(ctx context.Context) (*StagingFlushResponse, erro
 	if err != nil {
 		return nil, err
 	}
+	s.InvalidateStagingCache()
 	status, _ := s.GetStagingStats(ctx)
 	return &StagingFlushResponse{
 		OK:                     res.FailedCount == 0,
@@ -676,6 +785,7 @@ func (s *Service) StageItemContent(
 		slog.Duration("staging_duration", staged.Duration),
 	)
 
+	s.InvalidateStagingCache()
 	if s.pipeline != nil {
 		s.pipeline.Wake()
 	}

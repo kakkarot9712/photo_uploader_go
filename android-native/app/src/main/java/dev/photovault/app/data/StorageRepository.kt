@@ -43,6 +43,14 @@ class StorageRepository(
         }
     }
 
+    fun applyUsage(report: UsageReport) {
+        _usage.value = report
+    }
+
+    fun applyStaging(status: StagingStatusResponse) {
+        _staging.value = status
+    }
+
     fun clear() {
         _usage.value = null
         _staging.value = null

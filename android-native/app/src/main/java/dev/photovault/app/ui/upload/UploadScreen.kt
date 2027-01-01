@@ -587,6 +587,9 @@ private fun UploadQueueListCard(
                             text = UploadPolicy.formatBytes(item.size),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         StatusBadge(label = badgeLabel, tone = badgeTone)
                     }

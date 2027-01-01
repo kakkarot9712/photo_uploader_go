@@ -316,6 +316,25 @@ data class GalleryScanResponse(
 )
 
 @Serializable
+data class CacheWarmStatus(
+    val state: String = "idle",
+    val lastWarmedAt: String? = null,
+    val durationMs: Long = 0L,
+    val attempts: Int = 0,
+    val lastError: String? = null,
+)
+
+@Serializable
+data class DashboardSnapshot(
+    val type: String = "snapshot",
+    val usage: UsageReport? = null,
+    val gallery: GalleryStatusSnapshot? = null,
+    val staging: StagingStatusResponse? = null,
+    val cacheWarm: CacheWarmStatus? = null,
+    val serverTime: String = "",
+)
+
+@Serializable
 enum class ThemeMode {
     @SerialName("system")
     SYSTEM,

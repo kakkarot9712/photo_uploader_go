@@ -157,6 +157,9 @@ func runServer() error {
 		return fmt.Errorf("start gallery sync worker: %w", err)
 	}
 
+	cacheWarmer := gallery.NewCacheWarmer(rcloneClient, logger)
+	cacheWarmer.Start(ctx)
+
 	authSvc := auth.NewService(st, cfg.AdminUsername, cfg.AdminPasswordHash, cfg.SessionSecret, cfg.SessionTTL)
 	loginLimiter := auth.NewLoginRateLimiter(5, 15*time.Minute)
 
@@ -216,6 +219,15 @@ func runServer() error {
 		)
 	}
 
+	// Pre-warm R2 storage usage cache in the background so the first dashboard open is instant.
+	go func() {
+		warmCtx, warmCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer warmCancel()
+		if _, err := uploadSvc.GetUsage(warmCtx, false); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Debug("startup storage usage warm failed", slog.String("error", err.Error()))
+		}
+	}()
+
 	// Sample host/process memory once per minute so leak history is populated even when no client is open.
 	memSamplerDone := make(chan struct{})
 	go func() {
@@ -261,6 +273,8 @@ func runServer() error {
 	}()
 
 	authHandler := handler.NewAuthHandler(authSvc, loginLimiter, cfg.TrustProxyHeaders, logger)
+	dashboardWS := handler.NewDashboardWSHandler(authSvc, uploadSvc, syncWorker, cacheWarmer, cfg.CORSAllowedOrigins, logger)
+	uploadSvc.SetOnUsageRefreshed(dashboardWS.BroadcastUpdate)
 
 	httpHandler := server.NewHandler(server.Dependencies{
 		Logger:             logger,
@@ -271,6 +285,7 @@ func runServer() error {
 		Photos:             handler.NewPhotoHandler(r2Store, uploadSvc, syncWorker, cfg.PresignedURLTTL, logger),
 		Storage:            handler.NewStorageHandler(uploadSvc, logger),
 		Gallery:            handler.NewGalleryHandler(syncWorker, logger),
+		DashboardWS:        dashboardWS,
 		Meta:               handler.NewMetaHandler(AppVersion, cfg.ImmichPublicURL, uploadSvc),
 		Health: handler.NewHealthHandler(
 			func(c context.Context) error {

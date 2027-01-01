@@ -21,6 +21,10 @@ class GallerySyncRepository(
         apiClient.triggerGalleryScan().also { _status.value = it.status }
     }
 
+    fun applyStatus(snapshot: GalleryStatusSnapshot) {
+        _status.value = snapshot
+    }
+
     fun clear() {
         _status.value = null
     }
