@@ -51,4 +51,20 @@ func TestCacheWarmerRetriesAndReachesReady(t *testing.T) {
 	if rc.warmCalls.Load() != 1 {
 		t.Fatalf("expected 1 WarmCache call after check succeeded, got %d", rc.warmCalls.Load())
 	}
+
+	// Manual Trigger runs another cache warm and updates status to ready.
+	started, triggerStatus := warmer.Trigger()
+	if !started || triggerStatus.State != "warming" {
+		t.Fatalf("expected manual trigger to start warming, got started=%v status=%+v", started, triggerStatus)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if rc.warmCalls.Load() == 2 && warmer.Status().State == "ready" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rc.warmCalls.Load() != 2 || warmer.Status().State != "ready" {
+		t.Fatalf("expected manual trigger to finish ready with 2 warm calls, got calls=%d status=%+v", rc.warmCalls.Load(), warmer.Status())
+	}
 }

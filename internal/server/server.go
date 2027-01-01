@@ -70,6 +70,7 @@ func NewHandler(deps Dependencies) http.Handler {
 	// Gallery synchronization
 	mux.Handle("POST /api/v1/gallery/scan", requireAuth(http.HandlerFunc(deps.Gallery.Scan)))
 	mux.Handle("GET /api/v1/gallery/status", requireAuth(http.HandlerFunc(deps.Gallery.Status)))
+	mux.Handle("POST /api/v1/gallery/cache/warm", requireAuth(http.HandlerFunc(deps.Gallery.WarmCache)))
 
 	// Live dashboard WebSocket stream (performs its own Bearer / subprotocol auth before upgrade)
 	if deps.DashboardWS != nil {

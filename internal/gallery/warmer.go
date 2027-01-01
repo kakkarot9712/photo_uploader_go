@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// CacheWarmStatus reports the state of the non-blocking startup rclone VFS cache warmer.
+// CacheWarmStatus reports the state of the non-blocking rclone VFS cache warmer.
 type CacheWarmStatus struct {
 	State        string     `json:"state"` // "idle", "warming", "ready", "error"
 	LastWarmedAt *time.Time `json:"lastWarmedAt,omitempty"`
@@ -23,20 +23,23 @@ type CacheWarmerController interface {
 }
 
 // CacheWarmer pre-populates rclone's VFS directory cache in the background on startup
-// so the first Immich scan or external library interaction after a restart is fast.
+// and on explicit manual request so Immich scans and external library interactions are fast.
 type CacheWarmer struct {
 	rclone      CacheWarmerController
 	logger      *slog.Logger
 	retryDelays []time.Duration
 	now         func() time.Time
 
-	mu     sync.RWMutex
-	status CacheWarmStatus
-	doneCh chan struct{}
-	once   sync.Once
+	mu       sync.RWMutex
+	baseCtx  context.Context
+	status   CacheWarmStatus
+	running  bool
+	onChange func()
+	doneCh   chan struct{}
+	once     sync.Once
 }
 
-// NewCacheWarmer creates a new startup CacheWarmer.
+// NewCacheWarmer creates a new CacheWarmer.
 func NewCacheWarmer(rclone CacheWarmerController, logger *slog.Logger) *CacheWarmer {
 	if logger == nil {
 		logger = slog.Default()
@@ -50,17 +53,73 @@ func NewCacheWarmer(rclone CacheWarmerController, logger *slog.Logger) *CacheWar
 			15 * time.Second,
 			30 * time.Second,
 		},
-		now:    func() time.Time { return time.Now().UTC() },
-		status: CacheWarmStatus{State: "idle"},
-		doneCh: make(chan struct{}),
+		now:     func() time.Time { return time.Now().UTC() },
+		baseCtx: context.Background(),
+		status:  CacheWarmStatus{State: "idle"},
+		doneCh:  make(chan struct{}),
 	}
 }
 
-// Start launches the non-blocking startup cache warm goroutine.
+// SetOnStatusChange registers an optional callback invoked whenever the cache warm state changes
+// (used to broadcast live updates over the dashboard WebSocket).
+func (w *CacheWarmer) SetOnStatusChange(fn func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.onChange = fn
+}
+
+// Start launches the non-blocking startup cache warm goroutine and stores ctx for manual triggers.
 func (w *CacheWarmer) Start(ctx context.Context) {
+	w.mu.Lock()
+	if ctx != nil {
+		w.baseCtx = ctx
+	}
+	w.mu.Unlock()
 	w.once.Do(func() {
-		go w.run(ctx)
+		w.mu.Lock()
+		if w.rclone == nil {
+			w.mu.Unlock()
+			close(w.doneCh)
+			return
+		}
+		w.running = true
+		w.status.State = "warming"
+		w.status.LastError = ""
+		w.mu.Unlock()
+		w.notifyChange()
+		go w.run(ctx, w.retryDelays, true)
 	})
+}
+
+// Trigger starts a manual background rclone VFS cache warm-up if one is not already running.
+// Returns (true, status) when newly started, or (false, status) if already in progress.
+func (w *CacheWarmer) Trigger() (bool, CacheWarmStatus) {
+	w.mu.Lock()
+	if w.running {
+		cp := w.status
+		cp.LastWarmedAt = cloneTime(w.status.LastWarmedAt)
+		w.mu.Unlock()
+		return false, cp
+	}
+	if w.rclone == nil {
+		w.status.State = "error"
+		w.status.LastError = "rclone client is not configured"
+		cp := w.status
+		cp.LastWarmedAt = cloneTime(w.status.LastWarmedAt)
+		w.mu.Unlock()
+		return false, cp
+	}
+	ctx := w.baseCtx
+	w.running = true
+	w.status.State = "warming"
+	w.status.LastError = ""
+	cp := w.status
+	cp.LastWarmedAt = cloneTime(w.status.LastWarmedAt)
+	w.mu.Unlock()
+
+	w.notifyChange()
+	go w.run(ctx, []time.Duration{0}, false)
+	return true, cp
 }
 
 // Status returns a snapshot of the current cache warm state.
@@ -80,18 +139,26 @@ func (w *CacheWarmer) Wait(ctx context.Context) {
 	}
 }
 
-func (w *CacheWarmer) run(ctx context.Context) {
-	defer close(w.doneCh)
-	if w.rclone == nil {
-		return
+func (w *CacheWarmer) notifyChange() {
+	w.mu.RLock()
+	cb := w.onChange
+	w.mu.RUnlock()
+	if cb != nil {
+		cb()
 	}
+}
 
-	w.mu.Lock()
-	w.status.State = "warming"
-	w.status.LastError = ""
-	w.mu.Unlock()
+func (w *CacheWarmer) run(ctx context.Context, delays []time.Duration, closeDone bool) {
+	defer func() {
+		w.mu.Lock()
+		w.running = false
+		w.mu.Unlock()
+		if closeDone {
+			close(w.doneCh)
+		}
+		w.notifyChange()
+	}()
 
-	delays := w.retryDelays
 	if len(delays) == 0 {
 		delays = []time.Duration{0}
 	}
@@ -134,7 +201,8 @@ func (w *CacheWarmer) run(ctx context.Context) {
 			w.status.DurationMs = dur.Milliseconds()
 			w.status.LastError = ""
 			w.mu.Unlock()
-			w.logger.Info("rclone VFS cache warmed on startup",
+			w.logger.Info("rclone VFS cache warmed",
+				slog.Bool("startup", closeDone),
 				slog.Int("attempts", attempt+1),
 				slog.Duration("duration", dur),
 			)
@@ -148,6 +216,7 @@ func (w *CacheWarmer) run(ctx context.Context) {
 		}
 		w.mu.Unlock()
 		w.logger.Warn("rclone VFS cache warm attempt failed",
+			slog.Bool("startup", closeDone),
 			slog.Int("attempt", attempt+1),
 			slog.Int("max_attempts", len(delays)),
 			slog.Duration("duration", dur),

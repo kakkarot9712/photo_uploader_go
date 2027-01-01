@@ -325,6 +325,12 @@ data class CacheWarmStatus(
 )
 
 @Serializable
+data class WarmCacheResponse(
+    val started: Boolean = false,
+    val status: CacheWarmStatus = CacheWarmStatus(),
+)
+
+@Serializable
 data class DashboardSnapshot(
     val type: String = "snapshot",
     val usage: UsageReport? = null,

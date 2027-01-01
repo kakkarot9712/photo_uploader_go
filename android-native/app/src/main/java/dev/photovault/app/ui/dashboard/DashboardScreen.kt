@@ -104,6 +104,7 @@ fun DashboardScreen(
 
     var loading by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
+    var warmingCache by remember { mutableStateOf(false) }
     var flushingMemory by remember { mutableStateOf(false) }
     var confirmFlushStaging by remember { mutableStateOf(false) }
     var flushingStaging by remember { mutableStateOf(false) }
@@ -408,12 +409,27 @@ fun DashboardScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         val cw = cacheWarmStatus
-                        if (cw != null && cw.state == "warming") {
+                        if (cw != null) {
                             Spacer(Modifier.height(4.dp))
+                            val cacheText = when (cw.state) {
+                                "warming" -> "rclone cache: Warming directory tree…"
+                                "ready" -> {
+                                    val dur = if (cw.durationMs > 0L) " (${(cw.durationMs / 1000.0).let { if (it < 1.0) "${cw.durationMs}ms" else String.format("%.1fs", it) }})" else ""
+                                    "rclone cache: Ready • ${UploadPolicy.formatRelativeTime(cw.lastWarmedAt)}$dur"
+                                }
+                                "error" -> "rclone cache: Error (${cw.lastError ?: "failed"})"
+                                else -> "rclone cache: Idle"
+                            }
                             Text(
-                                text = "Warming external library cache in background…",
+                                text = cacheText,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
+                                color = when (cw.state) {
+                                    "warming" -> MaterialTheme.colorScheme.primary
+                                    "error" -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         if (!gs?.lastError.isNullOrBlank()) {
@@ -470,6 +486,39 @@ fun DashboardScreen(
                                     Spacer(Modifier.width(6.dp))
                                     Text("Open Immich")
                                 }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        val isWarming = warmingCache || cacheWarmStatus?.state == "warming"
+                        OutlinedButton(
+                            onClick = {
+                                warmingCache = true
+                                scope.launch {
+                                    container.gallerySyncRepository.warmCache()
+                                        .onSuccess { res ->
+                                            cacheWarmStatus = res.status
+                                            snackbarHostState.showSnackbar(
+                                                if (res.started) "Building rclone data path cache in background…"
+                                                else "rclone cache build is already running.",
+                                            )
+                                        }
+                                        .onFailure { e ->
+                                            snackbarHostState.showSnackbar(e.message ?: "Failed to start rclone cache build.")
+                                        }
+                                    warmingCache = false
+                                }
+                            },
+                            enabled = !isWarming,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            if (isWarming) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Building rclone cache…")
+                            } else {
+                                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Build rclone cache")
                             }
                         }
                     }

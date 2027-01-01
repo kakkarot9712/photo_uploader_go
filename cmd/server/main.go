@@ -274,8 +274,11 @@ func runServer() error {
 	}()
 
 	authHandler := handler.NewAuthHandler(authSvc, loginLimiter, cfg.TrustProxyHeaders, logger)
+	galleryHandler := handler.NewGalleryHandler(syncWorker, logger)
+	galleryHandler.SetCacheWarmer(cacheWarmer)
 	dashboardWS := handler.NewDashboardWSHandler(authSvc, uploadSvc, syncWorker, cacheWarmer, cfg.CORSAllowedOrigins, logger)
 	uploadSvc.SetOnUsageRefreshed(dashboardWS.BroadcastUpdate)
+	cacheWarmer.SetOnStatusChange(dashboardWS.BroadcastUpdate)
 
 	httpHandler := server.NewHandler(server.Dependencies{
 		Logger:             logger,
@@ -285,7 +288,7 @@ func runServer() error {
 		Uploads:            handler.NewUploadHandler(uploadSvc, logger),
 		Photos:             handler.NewPhotoHandler(r2Store, uploadSvc, syncWorker, cfg.PresignedURLTTL, logger),
 		Storage:            handler.NewStorageHandler(uploadSvc, logger),
-		Gallery:            handler.NewGalleryHandler(syncWorker, logger),
+		Gallery:            galleryHandler,
 		DashboardWS:        dashboardWS,
 		Meta:               handler.NewMetaHandler(AppVersion, cfg.ImmichPublicURL, uploadSvc),
 		Health: handler.NewHealthHandler(

@@ -27,6 +27,7 @@ import dev.photovault.app.core.model.StagingStatusResponse
 import dev.photovault.app.core.model.UploadIdsRequest
 import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.core.model.UsageReport
+import dev.photovault.app.core.model.WarmCacheResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -324,6 +325,9 @@ class PhotoVaultApiClient(
 
     suspend fun triggerGalleryScan(): GalleryScanResponse =
         request("POST", "/api/v1/gallery/scan", GalleryScanResponse.serializer())
+
+    suspend fun warmGalleryCache(): WarmCacheResponse =
+        request("POST", "/api/v1/gallery/cache/warm", WarmCacheResponse.serializer())
 
     /**
      * Opens an authenticated WebSocket stream to `/api/v1/dashboard/ws` for instant,
