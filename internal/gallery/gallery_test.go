@@ -1575,3 +1575,220 @@ func TestWorkerEnforcesMinCooldownAndMaxWait(t *testing.T) {
 		t.Fatalf("expected manual trigger nextAttemptAt=%v, got %v", now, got)
 	}
 }
+
+func TestImmichClientPrefixStrippingPaginationAndChunking(t *testing.T) {
+	ctx := context.Background()
+	var (
+		mu          sync.Mutex
+		chunkSizes  []int
+		addedAssets = make(map[string]bool)
+	)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			var body struct {
+				OriginalFileName string `json:"originalFileName"`
+				Size             int    `json:"size"`
+				Page             int    `json:"page"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Page == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"assets": map[string]any{
+						"items": []map[string]any{
+							{"id": "wrong-folder", "originalFileName": body.OriginalFileName, "originalPath": "/external/photos/Other/" + body.OriginalFileName},
+							{"id": "trashed-id", "originalFileName": body.OriginalFileName, "originalPath": "/external/photos/Trips/Goa/" + body.OriginalFileName, "isTrashed": true},
+						},
+						"nextPage": "2",
+					},
+				})
+				return
+			}
+			// Page 2 returns the real non-trashed asset WITHOUT R2_PREFIX in originalPath.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"assets": map[string]any{
+					"items": []map[string]any{
+						{"id": "real-asset", "originalFileName": body.OriginalFileName, "originalPath": "/external/photos/Trips/Goa/" + body.OriginalFileName, "isTrashed": false},
+					},
+					"nextPage": nil,
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/albums/alb-1/assets":
+			var body struct {
+				IDs []string `json:"ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			chunkSizes = append(chunkSizes, len(body.IDs))
+			type res struct {
+				ID      string `json:"id"`
+				Success bool   `json:"success"`
+				Error   string `json:"error,omitempty"`
+			}
+			resp := make([]res, 0, len(body.IDs))
+			for _, id := range body.IDs {
+				if id == "bad-id" {
+					resp = append(resp, res{ID: id, Success: false, Error: "not_found"})
+					continue
+				}
+				addedAssets[id] = true
+				resp = append(resp, res{ID: id, Success: true})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(resp)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	c := NewImmichClient(ImmichConfig{BaseURL: ts.URL, APIKey: "k", LibraryID: "lib-1"})
+	c.SetR2Prefix("galleries/personal/")
+
+	id, err := c.FindAssetIDByObjectKey(ctx, "galleries/personal/Trips/Goa/uuid-beach.jpg")
+	if err != nil || id != "real-asset" {
+		t.Fatalf("expected real-asset after prefix stripping and pagination, got id=%q err=%v", id, err)
+	}
+
+	// Send 250 IDs including 1 bad ID -> must chunk at 100 and preserve all 249 successes.
+	ids := make([]string, 0, 250)
+	for i := range 249 {
+		ids = append(ids, fmt.Sprintf("a-%03d", i))
+	}
+	ids = append(ids, "bad-id")
+
+	res, err := c.AddAssetsToAlbumDetailed(ctx, "alb-1", ids)
+	if err != nil {
+		t.Fatalf("unexpected AddAssetsToAlbumDetailed error: %v", err)
+	}
+	if len(chunkSizes) != 3 || chunkSizes[0] != 100 || chunkSizes[1] != 100 || chunkSizes[2] != 50 {
+		t.Fatalf("expected chunk sizes [100 100 50], got %v", chunkSizes)
+	}
+	if len(res.Succeeded) != 249 || len(res.Failed) != 1 || res.Failed[0].ID != "bad-id" {
+		t.Fatalf("unexpected detailed result: succeeded=%d failed=%+v", len(res.Succeeded), res.Failed)
+	}
+}
+
+func TestWorkerDefersScanAndAlbumSyncWhileUploadsActiveAndPreservesOver500Keys(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var (
+		mu            sync.Mutex
+		uploadsActive atomic.Bool
+		scanCalls     atomic.Int32
+		addedAssetIDs = make(map[string]bool)
+		searchCalls   atomic.Int32
+	)
+	uploadsActive.Store(true)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/libraries/lib-1/scan":
+			scanCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/queues":
+			_, _ = w.Write([]byte(`[{"name":"library","statistics":{"active":0,"waiting":0}}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/albums":
+			_ = json.NewEncoder(w).Encode([]ImmichAlbum{{ID: "alb-big", AlbumName: "BigTrip"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			searchCalls.Add(1)
+			var body struct {
+				OriginalFileName string `json:"originalFileName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"assets": map[string]any{
+					"items": []map[string]string{
+						{
+							"id":               "id-" + body.OriginalFileName,
+							"originalFileName": body.OriginalFileName,
+							"originalPath":     "/external/photos/BigTrip/" + body.OriginalFileName,
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/albums/alb-big/assets":
+			var body struct {
+				IDs []string `json:"ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			type res struct {
+				ID      string `json:"id"`
+				Success bool   `json:"success"`
+			}
+			out := make([]res, 0, len(body.IDs))
+			for _, id := range body.IDs {
+				addedAssetIDs[id] = true
+				out = append(out, res{ID: id, Success: true})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(out)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	im := NewImmichClient(ImmichConfig{BaseURL: ts.URL, APIKey: "k", LibraryID: "lib-1"})
+	im.SetR2Prefix("photos/")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := NewWorker(st, &fakeRclone{}, im, logger, 0)
+	w.SetR2Prefix("photos/")
+	w.SetAlbumSyncDelays([]time.Duration{0, 10 * time.Millisecond})
+	w.albumScanPollInterval = 15 * time.Millisecond
+	w.SetUploadsActiveCheck(func(context.Context) (bool, error) {
+		return uploadsActive.Load(), nil
+	})
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		w.Stop(stopCtx)
+	}()
+
+	// Enqueue 650 photos (> old 500 cap!) plus a manual trigger and a delete before scan runs.
+	keys := make([]string, 650)
+	for i := range 650 {
+		keys[i] = fmt.Sprintf("photos/BigTrip/img-%04d.jpg", i)
+	}
+	if err := w.RequestSync(ctx, "upload", keys); err != nil {
+		t.Fatal(err)
+	}
+	// Delete 1 photo — it must be excluded from the album while the other 649 are kept.
+	if err := w.RequestSync(ctx, "delete", []string{keys[649]}); err != nil {
+		t.Fatal(err)
+	}
+
+	// While uploadsActive=true, automatic scan and album sync MUST NOT fire and ConsecutiveFailures stays 0.
+	time.Sleep(150 * time.Millisecond)
+	if scanCalls.Load() != 0 || searchCalls.Load() != 0 {
+		t.Fatalf("expected scan and album sync deferred mid-upload, got scans=%d searches=%d", scanCalls.Load(), searchCalls.Load())
+	}
+	if w.Status().ConsecutiveFailures != 0 {
+		t.Fatalf("deferring mid-upload must not increment ConsecutiveFailures, got %d", w.Status().ConsecutiveFailures)
+	}
+
+	// Mark uploads finished -> manual scan or deferred upload scan runs, and ALL 649 remaining photos enter the album!
+	uploadsActive.Store(false)
+	waitFor(t, 5*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(addedAssetIDs) == 649
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if addedAssetIDs["id-img-0649.jpg"] {
+		t.Fatalf("deleted photo must not be added to album")
+	}
+}

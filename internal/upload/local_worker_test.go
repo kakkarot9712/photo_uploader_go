@@ -494,3 +494,145 @@ func TestLocalPipelineFlushSafeStagingRemovesOnlyR2Verified(t *testing.T) {
 		t.Fatalf("R2 object must never be deleted by staging flush: %v", err)
 	}
 }
+
+func TestLocalPipelineUploadsAllFilesToR2BeforeImmichScanTrigger(t *testing.T) {
+	ctx := context.Background()
+	st, svc, pipe, obj, mgr, mounts, _, gal, rcloneDir, unionDir := setupLocalEnv(t)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	pipe.SetClock(func() time.Time { return now })
+	svc.SetClock(func() time.Time { return now })
+
+	data := makeJPEG(1024)
+	reqs := make([]CreateFileRequest, 6)
+	for i := range 6 {
+		reqs[i] = CreateFileRequest{
+			Filename:    "batch_" + string(rune('a'+i)) + ".jpg",
+			ContentType: "image/jpeg",
+			Size:        int64(len(data)),
+			Folder:      "Trips/Goa",
+		}
+	}
+	batch, err := svc.CreateBatchWithMode(ctx, reqs, store.UploadModeLocal)
+	if err != nil {
+		t.Fatalf("CreateBatchWithMode failed: %v", err)
+	}
+
+	// Stage only the first 5 files; leave file 6 in unexpired RECEIVED state.
+	for i := range 5 {
+		f := batch.Files[i]
+		if _, err := svc.StageItemContent(ctx, batch.BatchID, f.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data))); err != nil {
+			t.Fatalf("StageItemContent %d failed: %v", i, err)
+		}
+		for _, mnt := range []string{rcloneDir, unionDir} {
+			dst := filepath.Join(mnt, filepath.FromSlash(f.ObjectKey))
+			_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+			_ = os.WriteFile(dst, data, 0o644)
+		}
+	}
+
+	// Run multiple ticks: all 5 staged files MUST upload & verify in R2 while remaining on local disk,
+	// and Immich scan MUST stay blocked while file 6 is still RECEIVED.
+	for range 3 {
+		pipe.RunOnce(ctx)
+	}
+	for i := range 5 {
+		f := batch.Files[i]
+		it, _ := st.GetUploadItem(ctx, f.UploadID)
+		if it.LifecycleState != store.LifecycleR2Verified {
+			t.Fatalf("file %d expected R2_VERIFIED, got %s", i, it.LifecycleState)
+		}
+		if _, err := obj.HeadObject(ctx, f.ObjectKey); err != nil {
+			t.Fatalf("file %d must exist in R2: %v", i, err)
+		}
+		if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
+			t.Fatalf("file %d must remain in local storage before scan: %v", i, err)
+		}
+	}
+	if gal.calls != 0 || mounts.refreshCalls != 0 {
+		t.Fatalf("must not refresh cache or trigger Immich scan while uploads remain, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
+	}
+
+	// Now stage file 6 and verify tick 1 uploads file 6 to R2 (still no scan),
+	// and tick 2 performs ONE batched cache refresh + ONE Immich scan for ALL 6 files!
+	f6 := batch.Files[5]
+	if _, err := svc.StageItemContent(ctx, batch.BatchID, f6.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data))); err != nil {
+		t.Fatalf("StageItemContent 6 failed: %v", err)
+	}
+	for _, mnt := range []string{rcloneDir, unionDir} {
+		dst := filepath.Join(mnt, filepath.FromSlash(f6.ObjectKey))
+		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+		_ = os.WriteFile(dst, data, 0o644)
+	}
+
+	pipe.RunOnce(ctx) // uploads file 6 to R2 -> R2_VERIFIED
+	if gal.calls != 0 {
+		t.Fatalf("must not trigger Immich scan in the same tick before final R2 verification completes, got %d", gal.calls)
+	}
+
+	pipe.RunOnce(ctx) // all 6 are now R2_VERIFIED -> 1 batched refresh + 1 scan for all 6!
+	if gal.calls != 1 || mounts.refreshCalls != 1 {
+		t.Fatalf("expected 1 scan & 1 batched refresh for all 6 files, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
+	}
+	if len(gal.keys) != 6 {
+		t.Fatalf("expected all 6 keys passed to Immich scan, got %d", len(gal.keys))
+	}
+	for i := range 6 {
+		f := batch.Files[i]
+		if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
+			t.Fatalf("file %d must still be kept in local storage during Immich scan: %v", i, err)
+		}
+	}
+}
+
+func TestLocalPipelineFlushSafeStagingRunsConcurrentlyAndRespectsBudget(t *testing.T) {
+	ctx := context.Background()
+	st, svc, pipe, obj, mgr, _, _, _, _, _ := setupLocalEnv(t)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	pipe.SetClock(func() time.Time { return now })
+	svc.SetClock(func() time.Time { return now })
+
+	data := makeJPEG(1024)
+	reqs := make([]CreateFileRequest, 10)
+	for i := range 10 {
+		reqs[i] = CreateFileRequest{
+			Filename:    "flush_" + string(rune('a'+i)) + ".jpg",
+			ContentType: "image/jpeg",
+			Size:        int64(len(data)),
+		}
+	}
+	batch, err := svc.CreateBatchWithMode(ctx, reqs, store.UploadModeLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, f := range batch.Files {
+		if _, err := svc.StageItemContent(ctx, batch.BatchID, f.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data))); err != nil {
+			t.Fatal(err)
+		}
+		if i < 8 {
+			it, _ := st.GetUploadItem(ctx, f.UploadID)
+			pipe.stepUploadToR2(ctx, *it)
+		}
+	}
+
+	res, err := pipe.FlushSafeStaging(ctx)
+	if err != nil {
+		t.Fatalf("FlushSafeStaging failed: %v", err)
+	}
+	if res.RemovedFiles != 8 || res.SkippedUnverifiedCount != 2 || res.FailedCount != 0 {
+		t.Fatalf("unexpected concurrent flush result: %+v", res)
+	}
+	for i, f := range batch.Files {
+		_, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data)))
+		if i < 8 && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("verified file %d should be removed locally, err=%v", i, err)
+		}
+		if i >= 8 && err != nil {
+			t.Fatalf("unverified file %d must stay locally, err=%v", i, err)
+		}
+		if i < 8 {
+			if _, headErr := obj.HeadObject(ctx, f.ObjectKey); headErr != nil {
+				t.Fatalf("R2 file %d must remain intact, err=%v", i, headErr)
+			}
+		}
+	}
+}

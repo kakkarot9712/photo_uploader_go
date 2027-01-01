@@ -4,9 +4,12 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"photo-vault/internal/upload"
 )
+
+const stagingFlushWriteDeadline = 3 * time.Minute
 
 // StorageHandler serves storage quota and usage statistics.
 type StorageHandler struct {
@@ -48,6 +51,11 @@ func (h *StorageHandler) FlushMemory(w http.ResponseWriter, r *http.Request) {
 
 // FlushStaging handles POST /api/v1/storage/staging/flush.
 func (h *StorageHandler) FlushStaging(w http.ResponseWriter, r *http.Request) {
+	// Extend per-request write deadline because live R2 HeadObject verification
+	// across many staged files can exceed the default HTTPRequestTimeout (30s).
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(stagingFlushWriteDeadline))
+
 	resp, err := h.uploadSvc.FlushStaging(r.Context())
 	if err != nil {
 		var valErr *upload.ValidationError

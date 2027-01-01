@@ -91,6 +91,12 @@ class PhotoVaultApiClient(
         .addInterceptor(SafeLoggingInterceptor(debugLogging, "PhotoVaultStaging"))
         .build()
 
+    /** Dedicated longer-timeout client for staging flush (verifies many objects against R2). */
+    private val longActionHttpClient: OkHttpClient = apiHttpClient.newBuilder()
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
     private val _backendReachable = MutableStateFlow(true)
     val backendReachable: StateFlow<Boolean> = _backendReachable.asStateFlow()
 
@@ -196,13 +202,23 @@ class PhotoVaultApiClient(
     suspend fun getUploadBatch(batchId: String): BatchStatusView =
         request("GET", "/api/v1/uploads/batches/${enc(batchId)}", BatchStatusView.serializer())
 
-    suspend fun completeUploadBatch(batchId: String, uploadIds: List<String>? = null): CompleteBatchResponse =
+    suspend fun completeUploadBatch(
+        batchId: String,
+        uploadIds: List<String>? = null,
+        deferGallerySync: Boolean = false,
+    ): CompleteBatchResponse =
         request(
             method = "POST",
             path = "/api/v1/uploads/batches/${enc(batchId)}/complete",
             serializer = CompleteBatchResponse.serializer(),
-            bodyJson = if (!uploadIds.isNullOrEmpty()) {
-                json.encodeToString(UploadIdsRequest.serializer(), UploadIdsRequest(uploadIds))
+            bodyJson = if (!uploadIds.isNullOrEmpty() || deferGallerySync) {
+                json.encodeToString(
+                    UploadIdsRequest.serializer(),
+                    UploadIdsRequest(
+                        uploadIds = uploadIds?.takeIf { it.isNotEmpty() },
+                        deferGallerySync = if (deferGallerySync) true else null,
+                    ),
+                )
             } else {
                 "{}"
             },
@@ -273,7 +289,12 @@ class PhotoVaultApiClient(
         request("GET", "/api/v1/storage/staging", StagingStatusResponse.serializer())
 
     suspend fun flushStaging(): StagingFlushResponse =
-        request("POST", "/api/v1/storage/staging/flush", StagingFlushResponse.serializer())
+        request(
+            method = "POST",
+            path = "/api/v1/storage/staging/flush",
+            serializer = StagingFlushResponse.serializer(),
+            clientOverride = longActionHttpClient,
+        )
 
     suspend fun flushMemory(clearRcloneCache: Boolean = false): MemoryFlushResponse =
         request(
@@ -301,6 +322,7 @@ class PhotoVaultApiClient(
         skipCsrf: Boolean = false,
         skipAuthHeader: Boolean = false,
         baseUrlOverride: String? = null,
+        clientOverride: OkHttpClient? = null,
     ): T = withContext(Dispatchers.IO) {
         val rawBase = baseUrlOverride ?: authProvider.baseUrl()
         val base = UploadPolicy.normalizeBaseUrl(rawBase)
@@ -342,12 +364,20 @@ class PhotoVaultApiClient(
         }
         requestBuilder.method(method, reqBody)
 
+        val httpClient = clientOverride ?: apiHttpClient
         val response = try {
-            apiHttpClient.newCall(requestBuilder.build()).execute()
+            httpClient.newCall(requestBuilder.build()).execute()
         } catch (e: IOException) {
-            _backendReachable.value = false
+            if (clientOverride == null) {
+                _backendReachable.value = false
+            }
+            val message = if (clientOverride != null) {
+                "Staging flush timed out or lost connection. Please check staging status and try again."
+            } else {
+                "Cannot reach Photo Vault backend ($base). Check that your server is online and Tailscale is connected."
+            }
             throw ApiException(
-                message = "Cannot reach Photo Vault backend ($base). Check that your server is online and Tailscale is connected.",
+                message = message,
                 status = 0,
                 code = "network_error",
                 isNetworkError = true,

@@ -25,6 +25,12 @@ type AlbumSyncer interface {
 	FindAssetIDByObjectKey(ctx context.Context, objectKey string) (string, error)
 }
 
+// DetailedAlbumSyncer is optionally implemented by AlbumSyncer backends that report
+// per-asset success/failure outcomes and support chunked album additions.
+type DetailedAlbumSyncer interface {
+	AddAssetsToAlbumDetailed(ctx context.Context, albumID string, assetIDs []string) (AddAlbumAssetsResult, error)
+}
+
 // RcloneController defines the rclone operations needed by the sync worker.
 type RcloneController interface {
 	CheckAvailable(ctx context.Context) error
@@ -64,6 +70,7 @@ type Worker struct {
 	maxRetry        time.Duration
 	r2Prefix        string
 	albumSyncDelays []time.Duration
+	uploadsActiveFn func(ctx context.Context) (bool, error)
 	now             func() time.Time
 
 	mu                    sync.Mutex
@@ -83,6 +90,7 @@ type Worker struct {
 	albumScanPollInterval time.Duration
 	albumScanStartedAt    time.Time
 	albumWaitingOnScan    bool
+	albumWaitingOnUpload  bool
 	albumRetryAttempt     int
 	albumGeneration       uint64
 	albumNextAttemptAt    time.Time
@@ -107,10 +115,11 @@ func NewWorker(
 		debounce:  debounce,
 		baseRetry: 5 * time.Second,
 		maxRetry:  15 * time.Minute,
-		// Default retry window covers ~15 minutes after upload/scan because Immich
-		// external-library scans over rclone mounts can take 5+ minutes on low-power hardware.
+		// Default retry window covers ~15 minutes after upload and scan finish because
+		// Immich external-library scans over rclone mounts can take 5+ minutes on low-power hardware.
+		// Start with a short grace delay so Immich has time to enqueue its library job.
 		albumSyncDelays: []time.Duration{
-			0,
+			5 * time.Second,
 			15 * time.Second,
 			30 * time.Second,
 			45 * time.Second,
@@ -182,6 +191,78 @@ func (w *Worker) SetClock(fn func() time.Time) {
 	w.now = fn
 }
 
+// SetUploadsActiveCheck overrides the default SQLite check used to defer Immich
+// library scans and album syncs while uploads are still in progress.
+func (w *Worker) SetUploadsActiveCheck(fn func(ctx context.Context) (bool, error)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.uploadsActiveFn = fn
+}
+
+func (w *Worker) areUploadsActive(ctx context.Context) bool {
+	w.mu.Lock()
+	fn := w.uploadsActiveFn
+	now := w.now()
+	w.mu.Unlock()
+	if fn != nil {
+		active, err := fn(ctx)
+		if err != nil {
+			w.logger.Warn("upload activity check failed; proceeding", slog.String("error", err.Error()))
+			return false
+		}
+		return active
+	}
+	if w.store == nil {
+		return false
+	}
+	active, err := w.store.HasPendingPreR2LocalUploads(ctx, now)
+	if err != nil {
+		w.logger.Warn("sqlite active upload check failed; proceeding", slog.String("error", err.Error()))
+		return false
+	}
+	return active
+}
+
+func (w *Worker) isScanPending() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.state.Pending || w.syncInProgress
+}
+
+// QueueAlbumKeys persistently queues verified upload keys for Immich album sync
+// without triggering an Immich scan or album sync mid-upload (used by multi-chunk
+// remote upload batches).
+func (w *Worker) QueueAlbumKeys(ctx context.Context, keys []string) error {
+	return w.persistPendingAlbumKeys(ctx, keys)
+}
+
+func (w *Worker) persistPendingAlbumKeys(ctx context.Context, keys []string) error {
+	if w.store == nil || len(keys) == 0 {
+		return nil
+	}
+	w.mu.Lock()
+	prefix := w.r2Prefix
+	now := w.now()
+	w.mu.Unlock()
+
+	grouped := groupKeysByAlbum(prefix, keys)
+	if len(grouped) == 0 {
+		return nil
+	}
+	items := make([]store.PendingAlbumItem, 0, len(keys))
+	for albumName, albumKeys := range grouped {
+		for _, k := range albumKeys {
+			items = append(items, store.PendingAlbumItem{
+				ObjectKey: k,
+				AlbumName: albumName,
+				CreatedAt: now,
+				UpdatedAt: now,
+			})
+		}
+	}
+	return w.store.EnqueuePendingAlbumItems(ctx, items)
+}
+
 // Start loads persisted sync state from SQLite and launches the worker goroutine.
 func (w *Worker) Start(ctx context.Context) error {
 	st, err := w.store.GetGallerySyncState(ctx)
@@ -194,6 +275,13 @@ func (w *Worker) Start(ctx context.Context) error {
 	w.mu.Unlock()
 
 	go w.loop(ctx)
+
+	// Resume any pending album assignments persisted before a restart.
+	if pendingItems, pErr := w.store.ListPendingAlbumItems(ctx); pErr == nil && len(pendingItems) > 0 {
+		if !w.isScanPending() {
+			w.scheduleAlbumSync(ctx, nil)
+		}
+	}
 	return nil
 }
 
@@ -294,6 +382,21 @@ func (w *Worker) enqueue(ctx context.Context, reason string, affectedKeys []stri
 	if err := w.store.SaveGallerySyncState(ctx, snapshot); err != nil {
 		return err
 	}
+	// Persist upload album mappings immediately so they are never lost to path caps,
+	// subsequent manual/delete triggers, or process restarts.
+	if len(affectedKeys) > 0 {
+		switch reason {
+		case "upload":
+			if err := w.persistPendingAlbumKeys(ctx, affectedKeys); err != nil {
+				w.logger.Warn("failed to persist pending album sync keys", slog.String("error", err.Error()))
+			}
+		case "delete":
+			if err := w.store.DeletePendingAlbumKeys(ctx, affectedKeys); err != nil {
+				w.logger.Warn("failed to remove deleted keys from pending album sync", slog.String("error", err.Error()))
+			}
+			w.removePendingKeysFromMemory(affectedKeys)
+		}
+	}
 	w.wake()
 	return nil
 }
@@ -378,19 +481,36 @@ func (w *Worker) runOnce(ctx context.Context) {
 	now := w.now()
 
 	if err != nil {
-		w.state.ConsecutiveFailures++
-		w.state.LastError = err.Error()
-		backoff := w.computeBackoff(w.state.ConsecutiveFailures)
-		next := now.Add(backoff)
-		w.state.NextAttemptAt = &next
-		w.state.Pending = true
-		w.state.UpdatedAt = now
-		w.logger.Warn("gallery sync failed; scheduled retry",
-			slog.String("reason", reason),
-			slog.Int("consecutive_failures", w.state.ConsecutiveFailures),
-			slog.Duration("retry_in", backoff),
-			slog.String("error", err.Error()),
-		)
+		if err == errUploadsInProgress {
+			wait := w.debounce
+			if wait <= 0 {
+				wait = 100 * time.Millisecond
+			} else if wait > 10*time.Second {
+				wait = 10 * time.Second
+			}
+			next := now.Add(wait)
+			w.state.NextAttemptAt = &next
+			w.state.Pending = true
+			w.state.UpdatedAt = now
+			w.logger.Info("gallery sync deferred until active uploads finish",
+				slog.String("reason", reason),
+				slog.Duration("retry_in", wait),
+			)
+		} else {
+			w.state.ConsecutiveFailures++
+			w.state.LastError = err.Error()
+			backoff := w.computeBackoff(w.state.ConsecutiveFailures)
+			next := now.Add(backoff)
+			w.state.NextAttemptAt = &next
+			w.state.Pending = true
+			w.state.UpdatedAt = now
+			w.logger.Warn("gallery sync failed; scheduled retry",
+				slog.String("reason", reason),
+				slog.Int("consecutive_failures", w.state.ConsecutiveFailures),
+				slog.Duration("retry_in", backoff),
+				slog.String("error", err.Error()),
+			)
+		}
 	} else {
 		// If a newer request arrived while this sync was running, keep pending=true so it coalesces cleanly.
 		newerRequested := w.state.LastScanRequestedAt != nil && reqAt != nil && w.state.LastScanRequestedAt.After(*reqAt)
@@ -436,6 +556,11 @@ func (w *Worker) executeSync(ctx context.Context, reason string, paths []string)
 		slog.String("reason", reason),
 		slog.Int("affected_paths", len(paths)),
 	)
+
+	// Never trigger an automatic Immich library scan or album sync while uploads are still in progress.
+	if reason != "manual" && w.areUploadsActive(ctx) {
+		return errUploadsInProgress
+	}
 
 	stageStart := w.now()
 	if err := w.rclone.CheckAvailable(ctx); err != nil {
@@ -578,8 +703,20 @@ func (w *Worker) executeSync(ctx context.Context, reason string, paths []string)
 	)
 
 	// Best-effort non-fatal mirroring of R2 custom folders into Immich albums.
+	// Also resume any upload keys persisted in pending_album_sync even if a subsequent
+	// manual/delete trigger overwrote PendingReason.
+	var albumKeys []string
 	if reason != "delete" && reason != "manual" && len(paths) > 0 {
-		w.scheduleAlbumSync(ctx, paths)
+		albumKeys = paths
+	}
+	hasPersistedAlbums := false
+	if w.store != nil {
+		if cnt, cErr := w.store.CountPendingAlbumItems(ctx); cErr == nil && cnt > 0 {
+			hasPersistedAlbums = true
+		}
+	}
+	if len(albumKeys) > 0 || hasPersistedAlbums {
+		w.scheduleAlbumSync(ctx, albumKeys)
 	}
 	return nil
 }
@@ -588,6 +725,11 @@ func (w *Worker) scheduleAlbumSync(ctx context.Context, paths []string) {
 	syncer, ok := w.immich.(AlbumSyncer)
 	if !ok {
 		return
+	}
+	if len(paths) > 0 {
+		if err := w.persistPendingAlbumKeys(ctx, paths); err != nil {
+			w.logger.Warn("immich album sync warning: failed to persist pending album keys", slog.String("error", err.Error()))
+		}
 	}
 	w.mu.Lock()
 	prefix := w.r2Prefix
@@ -598,6 +740,15 @@ func (w *Worker) scheduleAlbumSync(ctx context.Context, paths []string) {
 	}
 
 	grouped := groupKeysByAlbum(prefix, paths)
+	if w.store != nil {
+		if persisted, err := w.store.ListPendingAlbumItems(ctx); err == nil {
+			for _, it := range persisted {
+				grouped[it.AlbumName] = append(grouped[it.AlbumName], it.ObjectKey)
+			}
+		} else {
+			w.logger.Warn("immich album sync warning: failed to load persisted album keys", slog.String("error", err.Error()))
+		}
+	}
 	if len(grouped) == 0 {
 		return
 	}
@@ -629,6 +780,7 @@ func (w *Worker) scheduleAlbumSync(ctx context.Context, paths []string) {
 	w.albumRetryAttempt = 0
 	w.albumScanStartedAt = w.now()
 	w.albumWaitingOnScan = false
+	w.albumWaitingOnUpload = false
 	w.albumGeneration++
 	w.albumNextAttemptAt = w.now().Add(delays[0])
 	startWorker := !w.albumRunning
@@ -650,10 +802,13 @@ func (w *Worker) scheduleAlbumSync(ctx context.Context, paths []string) {
 
 func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 	defer w.albumWG.Done()
+	detailedSyncer, hasDetailed := syncer.(DetailedAlbumSyncer)
 
 	for {
 		w.albumMu.Lock()
 		if len(w.pendingAlbums) == 0 {
+			w.albumWaitingOnScan = false
+			w.albumWaitingOnUpload = false
 			w.albumRunning = false
 			w.albumMu.Unlock()
 			return
@@ -684,6 +839,61 @@ func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 			}
 		}
 
+		maxScanWait := w.albumScanMaxWait
+		if maxScanWait <= 0 {
+			maxScanWait = 30 * time.Minute
+		}
+		pollInterval := w.albumScanPollInterval
+		if pollInterval <= 0 {
+			pollInterval = 30 * time.Second
+		}
+		scanStartedAt := w.albumScanStartedAt
+		w.albumMu.Unlock()
+
+		// Gate 1: Never run Immich album sync while uploads are still in progress or another scan is queued.
+		if w.areUploadsActive(ctx) || w.isScanPending() {
+			w.albumMu.Lock()
+			firstWait := !w.albumWaitingOnUpload
+			w.albumWaitingOnUpload = true
+			w.albumNextAttemptAt = w.now().Add(pollInterval)
+			w.albumMu.Unlock()
+			if firstWait {
+				w.logger.Info("immich album sync deferred until uploads and scan complete",
+					slog.Duration("poll_interval", pollInterval),
+				)
+			}
+			continue
+		}
+
+		// Gate 2: Wait for an active Immich library scan to finish BEFORE searching/adding assets
+		// so we don't hammer Immich mid-scan or burn the post-scan retry budget.
+		scanRunning, scanSupported, scanErr := w.immich.IsLibraryScanRunning(ctx)
+		activeScan := scanErr == nil && scanSupported && scanRunning
+		if activeScan && w.now().Sub(scanStartedAt) < maxScanWait {
+			w.albumMu.Lock()
+			firstWait := !w.albumWaitingOnScan
+			w.albumWaitingOnScan = true
+			w.albumWaitingOnUpload = false
+			w.albumNextAttemptAt = w.now().Add(pollInterval)
+			w.albumMu.Unlock()
+			if firstWait {
+				w.logger.Info("immich album sync waiting for active library scan",
+					slog.Duration("poll_interval", pollInterval),
+				)
+			}
+			continue
+		}
+
+		w.albumMu.Lock()
+		if w.albumWaitingOnUpload {
+			w.albumWaitingOnUpload = false
+			w.albumRetryAttempt = 0
+			w.albumScanStartedAt = w.now()
+		}
+		if w.albumWaitingOnScan && !activeScan {
+			w.albumWaitingOnScan = false
+			w.albumRetryAttempt = 0
+		}
 		attempt := w.albumRetryAttempt
 		gen := w.albumGeneration
 		albumNames := make([]string, 0, len(w.pendingAlbums))
@@ -713,6 +923,7 @@ func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 			keys := snapshot[albumName]
 			foundIDs := make([]string, 0, len(keys))
 			seenIDs := make(map[string]struct{}, len(keys))
+			keysByAssetID := make(map[string][]string, len(keys))
 			foundKeys := make([]string, 0, len(keys))
 			var stillMissing []string
 
@@ -731,6 +942,7 @@ func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 					continue
 				}
 				foundKeys = append(foundKeys, key)
+				keysByAssetID[assetID] = append(keysByAssetID[assetID], key)
 				if _, dup := seenIDs[assetID]; !dup {
 					seenIDs[assetID] = struct{}{}
 					foundIDs = append(foundIDs, assetID)
@@ -747,38 +959,82 @@ func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 					)
 					continue
 				}
-				if err := syncer.AddAssetsToAlbum(ctx, albumID, foundIDs); err != nil {
-					w.evictAlbumID(albumName, albumID)
-					w.logger.Warn("immich album sync warning: failed to add assets to album",
-						slog.String("album", albumName),
-						slog.Int("asset_count", len(foundIDs)),
-						slog.String("error", err.Error()),
-					)
-					continue
-				}
-				w.logger.Info("immich album synced from R2 folder",
-					slog.String("album", albumName),
-					slog.String("album_id", albumID),
-					slog.Int("added_assets", len(foundIDs)),
-					slog.Int("pending_assets", len(stillMissing)),
-				)
-			}
 
-			// Remove only keys whose assets were successfully added to the album,
-			// preserving any new keys queued concurrently for this same album.
-			if len(foundKeys) > 0 {
-				w.removeSyncedAlbumKeys(albumName, foundKeys)
+				if hasDetailed {
+					res, addErr := detailedSyncer.AddAssetsToAlbumDetailed(ctx, albumID, foundIDs)
+					if res.AlbumNotFound {
+						w.evictAlbumID(albumName, albumID)
+						w.logger.Warn("immich album sync warning: album missing in Immich; will recreate",
+							slog.String("album", albumName),
+							slog.String("error", addErr.Error()),
+						)
+						continue
+					}
+					var syncedKeys []string
+					for _, id := range res.Succeeded {
+						syncedKeys = append(syncedKeys, keysByAssetID[id]...)
+					}
+					if len(syncedKeys) > 0 {
+						w.removeSyncedAlbumKeys(albumName, syncedKeys)
+						if w.store != nil {
+							if delErr := w.store.DeletePendingAlbumKeys(ctx, syncedKeys); delErr != nil {
+								w.logger.Warn("failed to delete synced album keys from sqlite", slog.String("error", delErr.Error()))
+							}
+						}
+					}
+					if len(res.Failed) > 0 || addErr != nil {
+						firstErr := ""
+						if len(res.Failed) > 0 {
+							firstErr = fmt.Sprintf("%s:%s", res.Failed[0].ID, res.Failed[0].Reason)
+						} else if addErr != nil {
+							firstErr = addErr.Error()
+						}
+						w.logger.Warn("immich album sync partially succeeded; retrying failed assets",
+							slog.String("album", albumName),
+							slog.String("album_id", albumID),
+							slog.Int("added_assets", len(res.Succeeded)),
+							slog.Int("failed_assets", len(res.Failed)),
+							slog.Int("pending_assets", len(stillMissing)+len(res.Failed)),
+							slog.String("first_error", firstErr),
+						)
+						continue
+					}
+					w.logger.Info("immich album synced from R2 folder",
+						slog.String("album", albumName),
+						slog.String("album_id", albumID),
+						slog.Int("added_assets", len(res.Succeeded)),
+						slog.Int("pending_assets", len(stillMissing)),
+					)
+				} else {
+					if err := syncer.AddAssetsToAlbum(ctx, albumID, foundIDs); err != nil {
+						w.evictAlbumID(albumName, albumID)
+						w.logger.Warn("immich album sync warning: failed to add assets to album",
+							slog.String("album", albumName),
+							slog.Int("asset_count", len(foundIDs)),
+							slog.String("error", err.Error()),
+						)
+						continue
+					}
+					if len(foundKeys) > 0 {
+						w.removeSyncedAlbumKeys(albumName, foundKeys)
+						if w.store != nil {
+							_ = w.store.DeletePendingAlbumKeys(ctx, foundKeys)
+						}
+					}
+					w.logger.Info("immich album synced from R2 folder",
+						slog.String("album", albumName),
+						slog.String("album_id", albumID),
+						slog.Int("added_assets", len(foundIDs)),
+						slog.Int("pending_assets", len(stillMissing)),
+					)
+				}
 			}
 		}
-
-		// If Immich is still actively running a library scan, do not exhaust the
-		// post-scan retry budget while waiting for indexing to finish.
-		scanRunning, scanSupported, scanErr := w.immich.IsLibraryScanRunning(ctx)
-		activeScan := scanErr == nil && scanSupported && scanRunning
 
 		w.albumMu.Lock()
 		if len(w.pendingAlbums) == 0 {
 			w.albumWaitingOnScan = false
+			w.albumWaitingOnUpload = false
 			w.albumRunning = false
 			w.albumMu.Unlock()
 			return
@@ -788,53 +1044,54 @@ func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 			w.albumMu.Unlock()
 			continue
 		}
-		maxScanWait := w.albumScanMaxWait
-		if maxScanWait <= 0 {
-			maxScanWait = 30 * time.Minute
-		}
-		pollInterval := w.albumScanPollInterval
-		if pollInterval <= 0 {
-			pollInterval = 30 * time.Second
-		}
-		if activeScan && w.now().Sub(w.albumScanStartedAt) < maxScanWait {
-			firstWait := !w.albumWaitingOnScan
-			w.albumWaitingOnScan = true
-			w.albumNextAttemptAt = w.now().Add(pollInterval)
-			w.albumMu.Unlock()
-			if firstWait {
-				w.logger.Info("immich album sync waiting for active library scan",
-					slog.Duration("poll_interval", pollInterval),
-				)
-			}
-			continue
-		}
-		if w.albumWaitingOnScan && !activeScan {
-			// Scan just finished; re-check immediately for newly imported assets.
-			w.albumWaitingOnScan = false
-			w.albumRetryAttempt = 0
-			w.albumNextAttemptAt = w.now()
-			w.albumMu.Unlock()
-			continue
-		}
 		w.albumRetryAttempt++
 		if w.albumRetryAttempt >= len(w.albumDelays) {
+			var abandonedKeys []string
 			remainingAlbums := len(w.pendingAlbums)
-			remainingAssets := 0
 			for _, keys := range w.pendingAlbums {
-				remainingAssets += len(keys)
+				abandonedKeys = append(abandonedKeys, keys...)
 			}
 			w.pendingAlbums = nil
 			w.albumWaitingOnScan = false
+			w.albumWaitingOnUpload = false
 			w.albumRunning = false
 			w.albumMu.Unlock()
+			if w.store != nil && len(abandonedKeys) > 0 {
+				_ = w.store.DeletePendingAlbumKeys(ctx, abandonedKeys)
+			}
 			w.logger.Warn("immich album sync finished with unindexed assets remaining",
 				slog.Int("remaining_albums", remainingAlbums),
-				slog.Int("remaining_assets", remainingAssets),
+				slog.Int("remaining_assets", len(abandonedKeys)),
 			)
 			return
 		}
 		w.albumNextAttemptAt = w.now().Add(w.albumDelays[w.albumRetryAttempt])
 		w.albumMu.Unlock()
+	}
+}
+
+func (w *Worker) removePendingKeysFromMemory(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	drop := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		drop[k] = struct{}{}
+	}
+	w.albumMu.Lock()
+	defer w.albumMu.Unlock()
+	for albumName, existing := range w.pendingAlbums {
+		remaining := existing[:0]
+		for _, k := range existing {
+			if _, ok := drop[k]; !ok {
+				remaining = append(remaining, k)
+			}
+		}
+		if len(remaining) == 0 {
+			delete(w.pendingAlbums, albumName)
+		} else {
+			w.pendingAlbums[albumName] = remaining
+		}
 	}
 }
 
@@ -962,7 +1219,10 @@ func groupKeysByAlbum(r2Prefix string, keys []string) map[string][]string {
 	return out
 }
 
-var errScanInProgress = &retryableError{msg: "immich library scan already in progress"}
+var (
+	errScanInProgress    = &retryableError{msg: "immich library scan already in progress"}
+	errUploadsInProgress = &retryableError{msg: "uploads still in progress"}
+)
 
 type retryableError struct {
 	msg string
@@ -991,7 +1251,7 @@ func mergePaths(existing, added []string) []string {
 	if len(added) == 0 {
 		return existing
 	}
-	const maxTrackedPaths = 500
+	const maxTrackedPaths = 5000
 	seen := make(map[string]struct{}, len(existing)+len(added))
 	out := make([]string, 0, len(existing)+len(added))
 	for _, p := range existing {

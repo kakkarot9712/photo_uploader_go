@@ -145,6 +145,15 @@ type LifecycleSummary struct {
 	StagedBytes         int64
 }
 
+// PendingAlbumItem represents a verified upload waiting to be added to an Immich album.
+type PendingAlbumItem struct {
+	ObjectKey string
+	AlbumName string
+	Attempts  int
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
 // GallerySyncState persists pending and historical gallery synchronization metadata.
 type GallerySyncState struct {
 	Pending             bool
@@ -261,6 +270,15 @@ CREATE TABLE IF NOT EXISTS gallery_sync_state (
 );
 
 INSERT OR IGNORE INTO gallery_sync_state (id, pending, updated_at) VALUES (1, 0, strftime('%s', 'now'));
+
+CREATE TABLE IF NOT EXISTS pending_album_sync (
+	object_key TEXT PRIMARY KEY,
+	album_name TEXT NOT NULL,
+	attempts   INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_album_sync_album ON pending_album_sync(album_name);
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return err
@@ -871,6 +889,124 @@ FROM gallery_sync_state WHERE id = 1`).Scan(
 	}
 	st.UpdatedAt = time.Unix(updatedAt, 0).UTC()
 	return &st, nil
+}
+
+// HasPendingPreR2LocalUploads reports whether any local-first upload item has not yet
+// been uploaded and verified in R2 (excluding expired RECEIVED placeholders and terminal states).
+func (s *Store) HasPendingPreR2LocalUploads(ctx context.Context, now time.Time) (bool, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS(
+	SELECT 1 FROM upload_items
+	WHERE upload_mode = ?
+	  AND (
+		lifecycle_state IN (?, ?, ?, ?)
+		OR (lifecycle_state = ? AND expires_at > ?)
+	  )
+)`,
+		UploadModeLocal,
+		LifecycleStaging, LifecycleStagedLocally, LifecycleUploadingToR2, LifecycleUploadedToR2,
+		LifecycleReceived, now.UTC().Unix(),
+	).Scan(&exists)
+	return exists != 0, err
+}
+
+// EnqueuePendingAlbumItems persistently records verified object keys that must be added
+// to an Immich album once uploads and library scanning finish.
+func (s *Store) EnqueuePendingAlbumItems(ctx context.Context, items []PendingAlbumItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+INSERT INTO pending_album_sync (object_key, album_name, attempts, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(object_key) DO UPDATE SET
+	album_name = excluded.album_name,
+	attempts = 0,
+	updated_at = excluded.updated_at`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, it := range items {
+		if it.ObjectKey == "" || it.AlbumName == "" {
+			continue
+		}
+		created := it.CreatedAt.UTC().Unix()
+		updated := it.UpdatedAt.UTC().Unix()
+		if _, err := stmt.ExecContext(ctx, it.ObjectKey, it.AlbumName, it.Attempts, created, updated); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// ListPendingAlbumItems returns all object keys awaiting Immich album assignment.
+func (s *Store) ListPendingAlbumItems(ctx context.Context) ([]PendingAlbumItem, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT object_key, album_name, attempts, created_at, updated_at
+FROM pending_album_sync
+ORDER BY album_name ASC, created_at ASC, object_key ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []PendingAlbumItem
+	for rows.Next() {
+		var (
+			it      PendingAlbumItem
+			created int64
+			updated int64
+		)
+		if err := rows.Scan(&it.ObjectKey, &it.AlbumName, &it.Attempts, &created, &updated); err != nil {
+			return nil, err
+		}
+		it.CreatedAt = time.Unix(created, 0).UTC()
+		it.UpdatedAt = time.Unix(updated, 0).UTC()
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+// DeletePendingAlbumKeys removes object keys from the persistent album sync queue.
+func (s *Store) DeletePendingAlbumKeys(ctx context.Context, objectKeys []string) error {
+	if len(objectKeys) == 0 {
+		return nil
+	}
+	const chunkSize = 500
+	for start := 0; start < len(objectKeys); start += chunkSize {
+		end := start + chunkSize
+		if end > len(objectKeys) {
+			end = len(objectKeys)
+		}
+		chunk := objectKeys[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, k := range chunk {
+			placeholders[i] = "?"
+			args[i] = k
+		}
+		query := `DELETE FROM pending_album_sync WHERE object_key IN (` + strings.Join(placeholders, ",") + `)`
+		if _, err := s.db.ExecContext(ctx, query, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CountPendingAlbumItems returns the number of object keys currently awaiting Immich album assignment.
+func (s *Store) CountPendingAlbumItems(ctx context.Context) (int64, error) {
+	var count int64
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_album_sync`).Scan(&count)
+	return count, err
 }
 
 // SaveGallerySyncState persists the singleton gallery synchronization state.

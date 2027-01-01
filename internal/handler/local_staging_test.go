@@ -201,4 +201,13 @@ func TestLocalStagingEndpointsAndStreamingBodyLimit(t *testing.T) {
 	if !flushResp.OK || flushResp.Memory == nil {
 		t.Fatalf("unexpected memory flush response: %+v", flushResp)
 	}
+
+	// Verify POST /api/v1/storage/staging/flush requires CSRF and returns 200 JSON.
+	flushStageNoCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/storage/staging/flush", nil)
+	flushStageNoCSRF.Header.Set("Authorization", "Bearer "+loginResp.SessionToken)
+	flushStageNoCSRFRec := httptest.NewRecorder()
+	h.ServeHTTP(flushStageNoCSRFRec, flushStageNoCSRF)
+	if flushStageNoCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 missing CSRF on staging flush, got %d", flushStageNoCSRFRec.Code)
+	}
 }

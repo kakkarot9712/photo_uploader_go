@@ -101,11 +101,13 @@ class UploadWorker(
         }
 
         var anyNetworkFailure = false
+        var deferredRemoteSync = false
 
         try {
             val chunks = validQueued.chunked(maxBatchSize)
-            for (initialChunk in chunks) {
+            for ((chunkIndex, initialChunk) in chunks.withIndex()) {
                 if (isStopped) throw CancellationException("Worker stopped")
+                val isLastChunk = chunkIndex == chunks.lastIndex
 
                 var chunk = initialChunk
                 val now = System.currentTimeMillis()
@@ -269,8 +271,18 @@ class UploadWorker(
                 }
 
                 if (uploadedIds.isNotEmpty()) {
+                    val deferSync = !isLastChunk && !isStopped
                     try {
-                        val completion = api.completeUploadBatch(createdBatch.batchId, uploadedIds)
+                        val completion = api.completeUploadBatch(
+                            batchId = createdBatch.batchId,
+                            uploadIds = uploadedIds,
+                            deferGallerySync = deferSync,
+                        )
+                        if (deferSync && completion.completedCount > 0) {
+                            deferredRemoteSync = true
+                        } else if (!deferSync) {
+                            deferredRemoteSync = false
+                        }
                         val syncErr = completion.gallerySyncError?.takeIf { it.isNotBlank() }
                         val statusByUploadId = completion.items.associateBy { it.uploadId }
                         for ((itemId, presigned) in presignedByItemId) {
@@ -319,6 +331,9 @@ class UploadWorker(
                 }
             }
 
+            if (deferredRemoteSync) {
+                runCatching { api.triggerGalleryScan() }
+            }
             container.storageRepository.refresh(forceRefresh = true)
             container.gallerySyncRepository.refresh()
             return if (anyNetworkFailure && runAttemptCount < 2) Result.retry() else Result.success()

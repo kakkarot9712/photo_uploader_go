@@ -78,17 +78,34 @@ type LocalPipeline struct {
 	lastOrphanScan time.Time
 }
 
-var activeLifecycleStates = []string{
-	store.LifecycleStagedLocally,
-	store.LifecycleUploadingToR2,
-	store.LifecycleUploadedToR2,
-	store.LifecycleR2Verified,
-	store.LifecycleCacheRefreshed,
-	store.LifecycleImmichScanQueued,
-	store.LifecycleImmichProcessing,
-	store.LifecycleImmichProcessingCompleted,
-	store.LifecycleLocalCleanupPending,
-}
+var (
+	preR2LifecycleStates = []string{
+		store.LifecycleStagedLocally,
+		store.LifecycleUploadingToR2,
+		store.LifecycleUploadedToR2,
+	}
+	readyForScanLifecycleStates = []string{
+		store.LifecycleR2Verified,
+		store.LifecycleCacheRefreshed,
+	}
+	postScanLifecycleStates = []string{
+		store.LifecycleImmichScanQueued,
+		store.LifecycleImmichProcessing,
+		store.LifecycleImmichProcessingCompleted,
+		store.LifecycleLocalCleanupPending,
+	}
+	activeLifecycleStates = []string{
+		store.LifecycleStagedLocally,
+		store.LifecycleUploadingToR2,
+		store.LifecycleUploadedToR2,
+		store.LifecycleR2Verified,
+		store.LifecycleCacheRefreshed,
+		store.LifecycleImmichScanQueued,
+		store.LifecycleImmichProcessing,
+		store.LifecycleImmichProcessingCompleted,
+		store.LifecycleLocalCleanupPending,
+	}
+)
 
 // NewLocalPipeline constructs a new background LocalPipeline worker.
 func NewLocalPipeline(
@@ -235,6 +252,8 @@ type StagingFlushResult struct {
 // FlushSafeStaging removes inactive temp files and deletes ONLY local staged copies
 // whose R2 object passes live HeadObject + size/type/checksum verification.
 // Unverified or in-flight files are strictly retained to prevent data loss.
+// HeadObject verification runs with bounded concurrency and a graceful time budget
+// so large staging queues return a clean summary instead of dropping the HTTP connection.
 func (p *LocalPipeline) FlushSafeStaging(ctx context.Context) (StagingFlushResult, error) {
 	var res StagingFlushResult
 	if p.stagingMgr == nil {
@@ -255,29 +274,70 @@ func (p *LocalPipeline) FlushSafeStaging(ctx context.Context) (StagingFlushResul
 		return res, fmt.Errorf("list staged items for flush: %w", err)
 	}
 
-	for _, item := range items {
-		if ctx.Err() != nil {
-			break
-		}
-		if !p.tryClaim(item.ID) {
+	// Pre-filter unverified items immediately without wasting WAN HeadObject calls.
+	candidates := make([]store.UploadItem, 0, len(items))
+	for _, it := range items {
+		if it.R2VerifiedAt == nil {
 			res.SkippedUnverifiedCount++
 			continue
 		}
-		func(it store.UploadItem) {
+		candidates = append(candidates, it)
+	}
+
+	// Bound total flush duration so the endpoint always returns a JSON summary cleanly.
+	const (
+		flushMaxConcurrency = 8
+		flushTimeBudget     = 90 * time.Second
+	)
+	flushCtx, cancel := context.WithTimeout(ctx, flushTimeBudget)
+	defer cancel()
+
+	var (
+		resMu sync.Mutex
+		wg    sync.WaitGroup
+		sem   = make(chan struct{}, flushMaxConcurrency)
+	)
+
+	for _, item := range candidates {
+		if flushCtx.Err() != nil {
+			resMu.Lock()
+			res.SkippedUnverifiedCount++
+			resMu.Unlock()
+			continue
+		}
+		if !p.tryClaim(item.ID) {
+			resMu.Lock()
+			res.SkippedUnverifiedCount++
+			resMu.Unlock()
+			continue
+		}
+
+		wg.Add(1)
+		go func(it store.UploadItem) {
+			defer wg.Done()
 			defer p.release(it.ID)
 
-			// Never remove files that haven't been verified in R2.
-			if it.R2VerifiedAt == nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-flushCtx.Done():
+				resMu.Lock()
 				res.SkippedUnverifiedCount++
+				resMu.Unlock()
 				return
 			}
-			info, err := p.objectStore.HeadObject(ctx, it.ObjectKey)
+
+			info, err := p.objectStore.HeadObject(flushCtx, it.ObjectKey)
 			if err != nil {
+				resMu.Lock()
 				res.SkippedUnverifiedCount++
+				resMu.Unlock()
 				return
 			}
 			if vErr := p.verifyR2Metadata(it, info); vErr != nil {
+				resMu.Lock()
 				res.SkippedUnverifiedCount++
+				resMu.Unlock()
 				return
 			}
 
@@ -295,16 +355,20 @@ func (p *LocalPipeline) FlushSafeStaging(ctx context.Context) (StagingFlushResul
 				return
 			}
 			if statErr != nil {
+				resMu.Lock()
 				res.FailedCount++
+				resMu.Unlock()
 				return
 			}
 
 			if err := p.stagingMgr.RemoveStagedFile(p.objectStore.Prefix(), it.ObjectKey); err != nil {
-				res.FailedCount++
 				p.logger.Warn("failed to remove verified local staged file during flush",
 					slog.String("upload_id", it.ID),
 					slog.String("error", err.Error()),
 				)
+				resMu.Lock()
+				res.FailedCount++
+				resMu.Unlock()
 				return
 			}
 
@@ -316,15 +380,21 @@ func (p *LocalPipeline) FlushSafeStaging(ctx context.Context) (StagingFlushResul
 			it.NextAttemptAt = nil
 			it.UpdatedAt = now
 			if err := p.store.UpdateUploadItemLifecycle(ctx, it); err != nil {
+				resMu.Lock()
 				res.FailedCount++
+				resMu.Unlock()
 				return
 			}
+
+			resMu.Lock()
 			res.RemovedFiles++
 			if localFI != nil {
 				res.FreedBytes += localFI.Size()
 			}
+			resMu.Unlock()
 		}(item)
 	}
+	wg.Wait()
 
 	p.logger.Info("flushed verified local staging files",
 		slog.Int("removed_files", res.RemovedFiles),
@@ -353,24 +423,62 @@ func (p *LocalPipeline) RunOnce(ctx context.Context) {
 		}
 	}
 
-	items, err := p.store.ListItemsByLifecycleStates(ctx, activeLifecycleStates, now, p.cfg.Concurrency*4)
+	// Phase 1 (highest priority): upload & verify staged files in R2 while keeping
+	// their local staged copies intact on disk.
+	preR2Items, err := p.store.ListItemsByLifecycleStates(ctx, preR2LifecycleStates, now, p.cfg.Concurrency*4)
 	if err != nil {
 		if ctx.Err() == nil {
-			p.logger.Warn("failed to list local lifecycle items", slog.String("error", err.Error()))
+			p.logger.Warn("failed to list pre-R2 local lifecycle items", slog.String("error", err.Error()))
 		}
 		return
 	}
-	if len(items) == 0 {
-		return
+	ranPreR2 := len(preR2Items) > 0
+	if ranPreR2 {
+		p.runItemsConcurrently(ctx, preR2Items)
 	}
 
-	// Batch newly refreshed items in the same tick for a single debounced Immich scan.
+	// Phase 2: Only refresh rclone cache and trigger Immich scan AFTER ALL local-mode
+	// uploads have been uploaded and verified in R2 (with local copies still preserved).
+	if !ranPreR2 && ctx.Err() == nil {
+		hasPendingPreR2, pErr := p.store.HasPendingPreR2LocalUploads(ctx, p.now())
+		if pErr != nil {
+			p.logger.Warn("failed to check pending pre-R2 local uploads", slog.String("error", pErr.Error()))
+		} else if hasPendingPreR2 {
+			p.logger.Debug("deferring immich scan until all staged files are verified in R2")
+		} else {
+			p.runScanSubmissionPhase(ctx, p.now())
+		}
+	} else if ranPreR2 && ctx.Err() == nil {
+		// Re-wake promptly so remaining R2 uploads (or Phase 2 once all are R2-verified)
+		// run without waiting a full PollInterval.
+		if more, mErr := p.store.HasPendingPreR2LocalUploads(ctx, p.now()); mErr == nil {
+			if more {
+				p.Wake()
+			} else if ready, rErr := p.store.ListItemsByLifecycleStates(ctx, readyForScanLifecycleStates, p.now(), 1); rErr == nil && len(ready) > 0 {
+				p.Wake()
+			}
+		}
+	}
+
+	// Phase 3: Poll Immich per-asset processing and perform safe local cleanup for
+	// previously scanned items (never removes local files before Immich finishes + grace period).
+	if ctx.Err() == nil {
+		postItems, err := p.store.ListItemsByLifecycleStates(ctx, postScanLifecycleStates, p.now(), p.cfg.Concurrency*4)
+		if err != nil {
+			if ctx.Err() == nil {
+				p.logger.Warn("failed to list post-scan local lifecycle items", slog.String("error", err.Error()))
+			}
+			return
+		}
+		if len(postItems) > 0 {
+			p.runItemsConcurrently(ctx, postItems)
+		}
+	}
+}
+
+func (p *LocalPipeline) runItemsConcurrently(ctx context.Context, items []store.UploadItem) {
 	sem := make(chan struct{}, p.cfg.Concurrency)
 	var wg sync.WaitGroup
-	var scanKeysMu sync.Mutex
-	var scanKeys []string
-	var scanItems []store.UploadItem
-
 	for _, item := range items {
 		if !p.tryClaim(item.ID) {
 			continue
@@ -385,53 +493,177 @@ func (p *LocalPipeline) RunOnce(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			}
-			needsScan := p.advanceItem(ctx, it)
-			if needsScan {
-				scanKeysMu.Lock()
-				scanKeys = append(scanKeys, it.ObjectKey)
-				scanItems = append(scanItems, it)
-				scanKeysMu.Unlock()
-			}
+			p.advanceItem(ctx, it)
 		}(item)
 	}
 	wg.Wait()
+}
 
-	// Coalesce Immich scan request across all items that finished cache refresh this cycle.
-	if len(scanKeys) > 0 && p.galleryScheduler != nil && ctx.Err() == nil {
-		stageStart := p.now()
-		if err := p.galleryScheduler.RequestSync(ctx, "upload", scanKeys); err != nil {
-			p.logger.Warn("immich scan submission failed; will retry",
-				slog.Int("item_count", len(scanKeys)),
-				slog.Duration("duration", p.now().Sub(stageStart)),
-				slog.String("error", err.Error()),
-			)
-			for _, it := range scanItems {
-				if latest, gErr := p.store.GetUploadItem(ctx, it.ID); gErr == nil {
-					p.scheduleRetry(ctx, *latest, "immich scan submission failed: "+err.Error(), false)
-				}
-			}
+func (p *LocalPipeline) runScanSubmissionPhase(ctx context.Context, now time.Time) {
+	// Fetch ALL R2-verified / cache-refreshed items together so a single batched
+	// cache refresh and coalesced Immich scan cover the entire completed upload.
+	items, err := p.store.ListItemsByLifecycleStates(ctx, readyForScanLifecycleStates, now, 5000)
+	if err != nil {
+		if ctx.Err() == nil {
+			p.logger.Warn("failed to list R2-verified items for scan", slog.String("error", err.Error()))
+		}
+		return
+	}
+	if len(items) == 0 {
+		return
+	}
+
+	var claimed []store.UploadItem
+	for _, it := range items {
+		if p.tryClaim(it.ID) {
+			claimed = append(claimed, it)
+		}
+	}
+	if len(claimed) == 0 {
+		return
+	}
+	defer func() {
+		for _, it := range claimed {
+			p.release(it.ID)
+		}
+	}()
+
+	var (
+		needRefresh []store.UploadItem
+		refreshKeys []string
+		scanItems   []store.UploadItem
+	)
+	for _, it := range claimed {
+		if it.LifecycleState == store.LifecycleCacheRefreshed {
+			scanItems = append(scanItems, it)
 		} else {
-			now := p.now()
-			p.logger.Info("immich scan queued for local-first batch",
-				slog.Int("item_count", len(scanKeys)),
-				slog.Duration("duration", now.Sub(stageStart)),
-			)
-			for _, it := range scanItems {
-				latest, gErr := p.store.GetUploadItem(ctx, it.ID)
-				if gErr != nil {
-					continue
+			needRefresh = append(needRefresh, it)
+			refreshKeys = append(refreshKeys, it.ObjectKey)
+		}
+	}
+
+	if len(needRefresh) > 0 {
+		stageStart := p.now()
+		if p.mounts != nil {
+			if err := p.mounts.CheckAvailable(ctx); err != nil {
+				p.logger.Warn("rclone/mount health check failed before batched cache refresh",
+					slog.Int("item_count", len(needRefresh)),
+					slog.Duration("duration", p.now().Sub(stageStart)),
+					slog.String("error", err.Error()),
+				)
+				for _, it := range needRefresh {
+					p.scheduleRetry(ctx, it, "mount health check failed: "+err.Error(), false)
 				}
-				latest.LifecycleState = store.LifecycleImmichScanQueued
-				latest.ScanQueuedAt = &now
-				latest.ThumbnailStatus = store.ThumbnailStatusPending
-				latest.RetryCount = 0
-				latest.LastErrorDetail = ""
-				nextPoll := now.Add(p.cfg.PollInterval)
-				latest.NextAttemptAt = &nextPoll
-				latest.UpdatedAt = now
-				_ = p.store.UpdateUploadItemLifecycle(ctx, *latest)
+				return
+			}
+			if err := p.mounts.Refresh(ctx, refreshKeys); err != nil {
+				p.logger.Warn("rclone batched vfs/refresh failed",
+					slog.Int("item_count", len(needRefresh)),
+					slog.Duration("duration", p.now().Sub(stageStart)),
+					slog.String("error", err.Error()),
+				)
+				for _, it := range needRefresh {
+					p.scheduleRetry(ctx, it, "rclone vfs/refresh failed: "+err.Error(), false)
+				}
+				return
+			}
+			if err := p.mounts.CheckMergerFSHealth(ctx); err != nil {
+				p.logger.Warn("mergerfs mount unhealthy; refusing to trigger immich scan",
+					slog.Int("item_count", len(needRefresh)),
+					slog.String("error", err.Error()),
+				)
+				for _, it := range needRefresh {
+					p.scheduleRetry(ctx, it, "mergerfs mount unhealthy: "+err.Error(), false)
+				}
+				return
 			}
 		}
+
+		rcloneMount := ""
+		if p.mounts != nil {
+			rcloneMount = p.mounts.MountPath()
+		}
+		refreshedNow := p.now()
+		var notReadable int
+		for _, it := range needRefresh {
+			if rcloneMount != "" {
+				if _, err := p.mounts.ConfirmObjectReadable(ctx, rcloneMount, it.ObjectKey, it.DeclaredSize); err != nil {
+					notReadable++
+					p.logger.Warn("object not yet readable via rclone mount",
+						slog.String("upload_id", it.ID),
+						slog.String("error", err.Error()),
+					)
+					p.scheduleRetry(ctx, it, "object not readable through rclone mount: "+err.Error(), false)
+					continue
+				}
+			}
+			it.LifecycleState = store.LifecycleCacheRefreshed
+			it.CacheRefreshedAt = &refreshedNow
+			it.RetryCount = 0
+			it.LastErrorDetail = ""
+			it.NextAttemptAt = &refreshedNow
+			it.UpdatedAt = refreshedNow
+			if err := p.store.UpdateUploadItemLifecycle(ctx, it); err != nil {
+				continue
+			}
+			scanItems = append(scanItems, it)
+		}
+		if notReadable > 0 {
+			p.logger.Info("deferring immich scan until all R2-verified files are readable on rclone mount",
+				slog.Int("unreadable_count", notReadable),
+				slog.Int("ready_count", len(scanItems)),
+			)
+			return
+		}
+		p.logger.Info("rclone directory cache refreshed and mounts verified for batch",
+			slog.Int("item_count", len(scanItems)),
+			slog.Duration("duration", p.now().Sub(stageStart)),
+		)
+	}
+
+	if len(scanItems) == 0 || p.galleryScheduler == nil || ctx.Err() != nil {
+		return
+	}
+
+	scanKeys := make([]string, 0, len(scanItems))
+	for _, it := range scanItems {
+		scanKeys = append(scanKeys, it.ObjectKey)
+	}
+
+	stageStart := p.now()
+	if err := p.galleryScheduler.RequestSync(ctx, "upload", scanKeys); err != nil {
+		p.logger.Warn("immich scan submission failed; will retry",
+			slog.Int("item_count", len(scanKeys)),
+			slog.Duration("duration", p.now().Sub(stageStart)),
+			slog.String("error", err.Error()),
+		)
+		for _, it := range scanItems {
+			if latest, gErr := p.store.GetUploadItem(ctx, it.ID); gErr == nil {
+				p.scheduleRetry(ctx, *latest, "immich scan submission failed: "+err.Error(), false)
+			}
+		}
+		return
+	}
+
+	queuedNow := p.now()
+	p.logger.Info("immich scan queued for local-first batch",
+		slog.Int("item_count", len(scanKeys)),
+		slog.Duration("duration", queuedNow.Sub(stageStart)),
+	)
+	for _, it := range scanItems {
+		latest, gErr := p.store.GetUploadItem(ctx, it.ID)
+		if gErr != nil {
+			continue
+		}
+		latest.LifecycleState = store.LifecycleImmichScanQueued
+		latest.ScanQueuedAt = &queuedNow
+		latest.ThumbnailStatus = store.ThumbnailStatusPending
+		latest.RetryCount = 0
+		latest.LastErrorDetail = ""
+		nextPoll := queuedNow.Add(p.cfg.PollInterval)
+		latest.NextAttemptAt = &nextPoll
+		latest.UpdatedAt = queuedNow
+		_ = p.store.UpdateUploadItemLifecycle(ctx, *latest)
 	}
 }
 

@@ -70,6 +70,7 @@ data class CreateBatchRequest(
 @Serializable
 data class UploadIdsRequest(
     val uploadIds: List<String>? = null,
+    val deferGallerySync: Boolean? = null,
 )
 
 @Serializable

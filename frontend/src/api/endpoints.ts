@@ -57,14 +57,22 @@ export const api = {
     }),
   getUploadBatch: (batchId: string) =>
     apiRequest<BatchStatusView>(`/api/v1/uploads/batches/${encodeURIComponent(batchId)}`),
-  completeUploadBatch: (batchId: string, uploadIds?: string[]) =>
-    apiRequest<CompleteBatchResponse>(
+  completeUploadBatch: (
+    batchId: string,
+    uploadIds?: string[],
+    options?: { deferGallerySync?: boolean },
+  ) => {
+    const body: { uploadIds?: string[]; deferGallerySync?: boolean } = {};
+    if (uploadIds && uploadIds.length > 0) body.uploadIds = uploadIds;
+    if (options?.deferGallerySync) body.deferGallerySync = true;
+    return apiRequest<CompleteBatchResponse>(
       `/api/v1/uploads/batches/${encodeURIComponent(batchId)}/complete`,
       {
         method: 'POST',
-        body: uploadIds && uploadIds.length > 0 ? { uploadIds } : {},
+        body,
       },
-    ),
+    );
+  },
   refreshUploadBatch: (batchId: string, uploadIds?: string[]) =>
     apiRequest<RefreshBatchResponse>(
       `/api/v1/uploads/batches/${encodeURIComponent(batchId)}/refresh`,

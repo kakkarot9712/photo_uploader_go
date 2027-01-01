@@ -29,8 +29,38 @@ type ImmichClient struct {
 	baseURL    string
 	apiKey     string
 	libraryID  string
+	r2Prefix   string
 	httpClient *http.Client
 }
+
+// SetR2Prefix configures the bucket prefix stripped when matching object keys against
+// Immich external-library asset paths (e.g. when rclone mounts bucket/<R2_PREFIX>).
+func (c *ImmichClient) SetR2Prefix(prefix string) {
+	p := strings.Trim(strings.TrimSpace(prefix), "/")
+	if p != "" {
+		p += "/"
+	}
+	c.r2Prefix = p
+}
+
+// FailedAlbumAsset records an individual asset ID that Immich rejected when adding to an album.
+type FailedAlbumAsset struct {
+	ID     string
+	Reason string
+}
+
+// AddAlbumAssetsResult summarizes per-asset outcomes from AddAssetsToAlbumDetailed.
+type AddAlbumAssetsResult struct {
+	Succeeded     []string
+	Failed        []FailedAlbumAsset
+	AlbumNotFound bool
+}
+
+const (
+	maxAlbumAssetsChunk   = 100
+	metadataSearchPerPage = 250
+	metadataSearchMaxPage = 10
+)
 
 // ImmichConfig configures the Immich REST API client.
 type ImmichConfig struct {
@@ -274,8 +304,24 @@ func (c *ImmichClient) CreateAlbum(ctx context.Context, name string) (*ImmichAlb
 // AddAssetsToAlbum adds asset UUIDs to an existing Immich album via PUT /api/albums/{id}/assets.
 // Duplicates are deduplicated both client-side and when Immich reports error="duplicate".
 func (c *ImmichClient) AddAssetsToAlbum(ctx context.Context, albumID string, assetIDs []string) error {
+	res, err := c.AddAssetsToAlbumDetailed(ctx, albumID, assetIDs)
+	if err != nil {
+		return err
+	}
+	if len(res.Failed) > 0 {
+		first := res.Failed[0]
+		return fmt.Errorf("immich add album assets reported %d failure(s) (first: %s:%s)", len(res.Failed), first.ID, first.Reason)
+	}
+	return nil
+}
+
+// AddAssetsToAlbumDetailed adds asset UUIDs to an existing Immich album in bounded chunks,
+// reporting exact per-asset successes (including duplicates) and failures so callers never
+// discard successfully added assets or re-add the whole batch when one asset fails.
+func (c *ImmichClient) AddAssetsToAlbumDetailed(ctx context.Context, albumID string, assetIDs []string) (AddAlbumAssetsResult, error) {
+	var out AddAlbumAssetsResult
 	if len(assetIDs) == 0 {
-		return nil
+		return out, nil
 	}
 	seen := make(map[string]struct{}, len(assetIDs))
 	uniqueIDs := make([]string, 0, len(assetIDs))
@@ -291,57 +337,90 @@ func (c *ImmichClient) AddAssetsToAlbum(ctx context.Context, albumID string, ass
 		uniqueIDs = append(uniqueIDs, id)
 	}
 	if len(uniqueIDs) == 0 {
-		return nil
+		return out, nil
 	}
-	payload, err := json.Marshal(struct {
-		IDs []string `json:"ids"`
-	}{IDs: uniqueIDs})
-	if err != nil {
-		return err
-	}
+
 	endpoint := fmt.Sprintf("%s/api/albums/%s/assets", c.baseURL, albumID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	c.setAuthHeaders(req)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("immich add album assets request: %w", err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("immich add album assets returned status %d", resp.StatusCode)
-	}
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 && trimmed[0] == '[' {
-		var results []struct {
-			ID      string `json:"id"`
-			Success bool   `json:"success"`
-			Error   string `json:"error"`
+	for start := 0; start < len(uniqueIDs); start += maxAlbumAssetsChunk {
+		end := start + maxAlbumAssetsChunk
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
 		}
-		if err := json.Unmarshal(trimmed, &results); err == nil {
-			var failedCount int
-			var firstErr string
-			for _, r := range results {
-				if r.Success || strings.EqualFold(r.Error, "duplicate") {
+		chunk := uniqueIDs[start:end]
+
+		payload, err := json.Marshal(struct {
+			IDs []string `json:"ids"`
+		}{IDs: chunk})
+		if err != nil {
+			return out, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return out, err
+		}
+		c.setAuthHeaders(req)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			// Preserve succeeded IDs from earlier chunks and mark remaining chunks failed.
+			for _, id := range uniqueIDs[start:] {
+				out.Failed = append(out.Failed, FailedAlbumAsset{ID: id, Reason: err.Error()})
+			}
+			return out, fmt.Errorf("immich add album assets request: %w", err)
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNotFound {
+			out.AlbumNotFound = true
+			return out, fmt.Errorf("immich add album assets returned status %d", resp.StatusCode)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			for _, id := range uniqueIDs[start:] {
+				out.Failed = append(out.Failed, FailedAlbumAsset{ID: id, Reason: fmt.Sprintf("http_%d", resp.StatusCode)})
+			}
+			return out, fmt.Errorf("immich add album assets returned status %d", resp.StatusCode)
+		}
+
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) > 0 && trimmed[0] == '[' {
+			var results []struct {
+				ID      string `json:"id"`
+				Success bool   `json:"success"`
+				Error   string `json:"error"`
+			}
+			if err := json.Unmarshal(trimmed, &results); err == nil {
+				if len(results) == 0 {
+					out.Succeeded = append(out.Succeeded, chunk...)
 					continue
 				}
-				failedCount++
-				if firstErr == "" {
-					firstErr = fmt.Sprintf("%s:%s", r.ID, r.Error)
+				reported := make(map[string]struct{}, len(results))
+				for _, r := range results {
+					id := strings.TrimSpace(r.ID)
+					if id == "" {
+						continue
+					}
+					reported[id] = struct{}{}
+					if r.Success || strings.EqualFold(r.Error, "duplicate") {
+						out.Succeeded = append(out.Succeeded, id)
+					} else {
+						out.Failed = append(out.Failed, FailedAlbumAsset{ID: id, Reason: r.Error})
+					}
 				}
-			}
-			if failedCount > 0 {
-				return fmt.Errorf("immich add album assets reported %d failure(s) (first: %s)", failedCount, firstErr)
+				// Any ID requested in this chunk omitted from a non-empty response array is retried.
+				for _, id := range chunk {
+					if _, ok := reported[id]; !ok {
+						out.Failed = append(out.Failed, FailedAlbumAsset{ID: id, Reason: "missing_from_response"})
+					}
+				}
+				continue
 			}
 		}
+		// Non-array 2xx response means Immich accepted the entire chunk.
+		out.Succeeded = append(out.Succeeded, chunk...)
 	}
-	return nil
+	return out, nil
 }
 
 // AssetDetail captures the subset of Immich's AssetResponseDto used for
@@ -466,61 +545,98 @@ func (c *ImmichClient) CheckThumbnailAvailable(ctx context.Context, assetID, siz
 }
 
 // FindAssetByObjectKey looks up an indexed Immich asset matching objectKey (and optionally
-// verifying it sits under externalLibPath). Returns (nil, nil) if not yet discovered.
+// verifying it sits under externalLibPath). Handles R2_PREFIX stripping, pagination, and
+// prefers non-trashed matches. Returns (nil, nil) if not yet discovered.
 func (c *ImmichClient) FindAssetByObjectKey(ctx context.Context, objectKey, externalLibPath string) (*AssetDetail, error) {
 	baseName := path.Base(objectKey)
-	payload, err := json.Marshal(struct {
-		OriginalFileName string `json:"originalFileName"`
-	}{OriginalFileName: baseName})
-	if err != nil {
-		return nil, err
+	normalizedKey := strings.TrimLeft(strings.ReplaceAll(objectKey, "\\", "/"), "/")
+	relKey := normalizedKey
+	if c.r2Prefix != "" && strings.HasPrefix(normalizedKey, c.r2Prefix) {
+		relKey = strings.TrimPrefix(normalizedKey, c.r2Prefix)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/search/metadata", bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	c.setAuthHeaders(req)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("immich search metadata request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("immich search metadata returned status %d", resp.StatusCode)
-	}
-	var searchResp struct {
-		Assets struct {
-			Items []AssetDetail `json:"items"`
-		} `json:"assets"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024*1024)).Decode(&searchResp); err != nil {
-		return nil, fmt.Errorf("decode immich search metadata: %w", err)
-	}
-
-	items := searchResp.Assets.Items
-	if len(items) == 0 {
-		return nil, nil
-	}
-	normalizedKey := strings.TrimLeft(objectKey, "/")
-	expectedFull := ""
-	if lib := strings.TrimRight(strings.ReplaceAll(externalLibPath, "\\", "/"), "/"); lib != "" {
+	lib := strings.TrimRight(strings.ReplaceAll(externalLibPath, "\\", "/"), "/")
+	var expectedFull, expectedRel string
+	if lib != "" {
 		expectedFull = lib + "/" + normalizedKey
+		expectedRel = lib + "/" + relKey
 	}
-	for i := range items {
-		normPath := strings.ReplaceAll(items[i].OriginalPath, "\\", "/")
-		if expectedFull != "" && normPath == expectedFull {
-			it := items[i]
-			return &it, nil
+
+	var trashedMatch *AssetDetail
+	for page := 1; page <= metadataSearchMaxPage; page++ {
+		payload, err := json.Marshal(struct {
+			OriginalFileName string `json:"originalFileName"`
+			Size             int    `json:"size"`
+			Page             int    `json:"page"`
+		}{
+			OriginalFileName: baseName,
+			Size:             metadataSearchPerPage,
+			Page:             page,
+		})
+		if err != nil {
+			return nil, err
 		}
-		if normPath == normalizedKey || strings.HasSuffix(normPath, "/"+normalizedKey) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/search/metadata", bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		c.setAuthHeaders(req)
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("immich search metadata request: %w", err)
+		}
+		var searchResp struct {
+			Assets struct {
+				Items    []AssetDetail   `json:"items"`
+				NextPage json.RawMessage `json:"nextPage"`
+			} `json:"assets"`
+		}
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&searchResp)
+		resp.Body.Close()
+
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("immich search metadata returned status %d", resp.StatusCode)
+		}
+		if decodeErr != nil {
+			return nil, fmt.Errorf("decode immich search metadata: %w", decodeErr)
+		}
+
+		items := searchResp.Assets.Items
+		if len(items) == 0 {
+			break
+		}
+		for i := range items {
+			normPath := strings.ReplaceAll(items[i].OriginalPath, "\\", "/")
+			matched := (expectedFull != "" && normPath == expectedFull) ||
+				(expectedRel != "" && normPath == expectedRel) ||
+				normPath == normalizedKey || strings.HasSuffix(normPath, "/"+normalizedKey) ||
+				(relKey != normalizedKey && (normPath == relKey || strings.HasSuffix(normPath, "/"+relKey)))
+			if !matched {
+				continue
+			}
 			it := items[i]
-			return &it, nil
+			if !it.IsTrashed {
+				return &it, nil
+			}
+			if trashedMatch == nil {
+				trashedMatch = &it
+			}
+		}
+
+		if !hasNextPage(searchResp.Assets.NextPage) {
+			break
 		}
 	}
-	return nil, nil
+	return trashedMatch, nil
+}
+
+func hasNextPage(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == `""` || trimmed == "0" || trimmed == "false" {
+		return false
+	}
+	return true
 }
 
 // FindAssetIDByObjectKey looks up an already-indexed Immich asset corresponding to an R2 object key

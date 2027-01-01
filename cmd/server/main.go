@@ -140,6 +140,7 @@ func runServer() error {
 		LibraryID: cfg.ImmichLibraryID,
 		Timeout:   cfg.HTTPRequestTimeout,
 	})
+	immichClient.SetR2Prefix(cfg.R2Prefix)
 
 	syncWorker := gallery.NewWorker(st, rcloneClient, immichClient, logger, cfg.GalleryScanDebounce)
 	syncWorker.SetR2Prefix(cfg.R2Prefix)

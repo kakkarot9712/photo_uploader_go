@@ -120,6 +120,12 @@ type GalleryScheduler interface {
 	RequestSync(ctx context.Context, reason string, affectedKeys []string) error
 }
 
+// GalleryAlbumQueuer is optionally implemented by GalleryScheduler backends that
+// persist album-sync keys without triggering a scan mid-upload (multi-chunk uploads).
+type GalleryAlbumQueuer interface {
+	QueueAlbumKeys(ctx context.Context, keys []string) error
+}
+
 // Config configures upload validation, quota, and presign policy.
 type Config struct {
 	MaxUploadSizeBytes int64
@@ -731,6 +737,12 @@ func (s *Service) GetBatch(ctx context.Context, batchID string) (*BatchStatusVie
 // reads, deletes invalid uploads, updates persisted status, invalidates usage cache, and
 // schedules a debounced gallery sync when new files are verified.
 func (s *Service) CompleteBatch(ctx context.Context, batchID string, uploadIDs []string) (*CompleteBatchResponse, error) {
+	return s.CompleteBatchWithOptions(ctx, batchID, uploadIDs, false)
+}
+
+// CompleteBatchWithOptions behaves like CompleteBatch and, when deferGallerySync is true,
+// persists verified keys for Immich album sync without triggering an Immich scan mid-upload.
+func (s *Service) CompleteBatchWithOptions(ctx context.Context, batchID string, uploadIDs []string, deferGallerySync bool) (*CompleteBatchResponse, error) {
 	batch, err := s.store.GetUploadBatch(ctx, batchID)
 	if err != nil {
 		return nil, err
@@ -859,7 +871,16 @@ func (s *Service) CompleteBatch(ctx context.Context, batchID string, uploadIDs [
 	if len(newlyVerifiedKeys) > 0 {
 		s.InvalidateUsageCache()
 		if s.gallery != nil {
-			if err := s.gallery.RequestSync(ctx, "upload", newlyVerifiedKeys); err != nil {
+			if deferGallerySync {
+				if queuer, ok := s.gallery.(GalleryAlbumQueuer); ok {
+					if err := queuer.QueueAlbumKeys(ctx, newlyVerifiedKeys); err != nil {
+						s.logger.Warn("failed to queue deferred album sync keys",
+							slog.String("batch_id", batch.ID),
+							slog.String("error", err.Error()),
+						)
+					}
+				}
+			} else if err := s.gallery.RequestSync(ctx, "upload", newlyVerifiedKeys); err != nil {
 				resp.GallerySyncError = "failed to schedule gallery refresh"
 				s.logger.Error("failed to schedule gallery sync after upload",
 					slog.String("batch_id", batch.ID),

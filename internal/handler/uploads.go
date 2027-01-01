@@ -29,7 +29,8 @@ type createBatchRequest struct {
 }
 
 type completeBatchRequest struct {
-	UploadIDs []string `json:"uploadIds"`
+	UploadIDs        []string `json:"uploadIds"`
+	DeferGallerySync bool     `json:"deferGallerySync,omitempty"`
 }
 
 // CreateBatch handles POST /api/v1/uploads/batches.
@@ -155,7 +156,7 @@ func (h *UploadHandler) CompleteBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.service.CompleteBatch(r.Context(), batchID, req.UploadIDs)
+	resp, err := h.service.CompleteBatchWithOptions(r.Context(), batchID, req.UploadIDs, req.DeferGallerySync)
 	if err != nil {
 		var valErr *upload.ValidationError
 		switch {

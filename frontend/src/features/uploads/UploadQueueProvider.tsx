@@ -403,18 +403,28 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
   );
 
   const verifyUploadedChunk = useCallback(
-    async (batchId: string, uploadedMap: Map<string, string>) => {
-      if (uploadedMap.size === 0) return;
+    async (
+      batchId: string,
+      uploadedMap: Map<string, string>,
+      deferGallerySync = false,
+    ): Promise<boolean> => {
+      if (uploadedMap.size === 0) return false;
       const uploadIds = Array.from(uploadedMap.keys());
       for (const localId of uploadedMap.values()) {
         patchItem(localId, { state: 'verifying', speedBps: 0 });
       }
       try {
-        const res = await api.completeUploadBatch(batchId, uploadIds);
+        const res = await api.completeUploadBatch(
+          batchId,
+          uploadIds,
+          deferGallerySync ? { deferGallerySync: true } : undefined,
+        );
+        let anyCompleted = false;
         for (const serverItem of res.items) {
           const localId = uploadedMap.get(serverItem.uploadId);
           if (!localId) continue;
           if (serverItem.status === 'completed') {
+            anyCompleted = true;
             patchItem(localId, {
               state: 'completed',
               photoId: serverItem.photoId,
@@ -433,12 +443,14 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
             'warning',
           );
         }
+        return anyCompleted;
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : 'Server verification failed. Retry to confirm.';
         for (const localId of uploadedMap.values()) {
           patchItem(localId, { state: 'failed', error: msg });
         }
+        return false;
       }
     },
     [patchItem, showToast],
@@ -460,11 +472,13 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
       setIsRunning(true);
       const maxBatchSize = Math.max(1, effectiveMeta?.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE);
       let refreshQueries = false;
+      let deferredRemoteSync = false;
 
       try {
         for (let offset = 0; offset < queue.length; offset += maxBatchSize) {
           if (cancelledAllRef.current) break;
           const chunk = queue.slice(offset, offset + maxBatchSize);
+          const isFinalChunk = offset + maxBatchSize >= queue.length;
 
           for (const it of chunk) {
             patchItem(it.id, { state: 'preparing', error: undefined });
@@ -522,8 +536,24 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
           });
 
           if (uploadedMap.size > 0) {
-            await verifyUploadedChunk(batchResp.batchId, uploadedMap);
+            const deferSync = !isFinalChunk && !cancelledAllRef.current;
+            const anyOk = await verifyUploadedChunk(batchResp.batchId, uploadedMap, deferSync);
+            if (deferSync && anyOk) {
+              deferredRemoteSync = true;
+            } else if (!deferSync) {
+              deferredRemoteSync = false;
+            }
             refreshQueries = true;
+          }
+        }
+
+        // If earlier remote chunks deferred gallery sync and the last chunk had no verified items
+        // (or the user cancelled mid-queue), trigger one scan so earlier chunks are still synced.
+        if (deferredRemoteSync) {
+          try {
+            await api.triggerGalleryScan();
+          } catch {
+            // Non-fatal: gallery sync can be retried from Dashboard/Settings.
           }
         }
 
