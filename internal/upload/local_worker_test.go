@@ -636,3 +636,49 @@ func TestLocalPipelineFlushSafeStagingRunsConcurrentlyAndRespectsBudget(t *testi
 		}
 	}
 }
+
+func TestLocalPipelineStaleReceivedItemDoesNotBlockImmichScan(t *testing.T) {
+	ctx := context.Background()
+	_, svc, pipe, _, _, mounts, _, gal, rcloneDir, unionDir := setupLocalEnv(t)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	pipe.SetClock(func() time.Time { return now })
+	svc.SetClock(func() time.Time { return now })
+
+	data := makeJPEG(1024)
+	batch, err := svc.CreateBatchWithMode(ctx, []CreateFileRequest{
+		{Filename: "ok.jpg", ContentType: "image/jpeg", Size: int64(len(data)), Folder: "Trips/Goa"},
+		{Filename: "abandoned.jpg", ContentType: "image/jpeg", Size: int64(len(data)), Folder: "Trips/Goa"},
+	}, store.UploadModeLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okFile := batch.Files[0]
+	if _, err := svc.StageItemContent(ctx, batch.BatchID, okFile.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	for _, mnt := range []string{rcloneDir, unionDir} {
+		dst := filepath.Join(mnt, filepath.FromSlash(okFile.ObjectKey))
+		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+		_ = os.WriteFile(dst, data, 0o644)
+	}
+
+	// Upload okFile to R2 while abandoned.jpg stays in RECEIVED.
+	pipe.RunOnce(ctx)
+	if gal.calls != 0 {
+		t.Fatalf("expected scan deferred initially while batch is fresh")
+	}
+
+	// Still within 60s of batch activity -> scan waits for abandoned.jpg.
+	now = now.Add(30 * time.Second)
+	pipe.RunOnce(ctx)
+	if gal.calls != 0 {
+		t.Fatalf("expected scan still deferred within 60s client activity window")
+	}
+
+	// After >60s with no client upload activity -> abandoned RECEIVED item must NOT block Immich scan!
+	now = now.Add(35 * time.Second)
+	pipe.RunOnce(ctx)
+	if gal.calls != 1 || mounts.refreshCalls != 1 {
+		t.Fatalf("expected scan triggered after stale RECEIVED window expired, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
+	}
+}

@@ -892,8 +892,16 @@ FROM gallery_sync_state WHERE id = 1`).Scan(
 }
 
 // HasPendingPreR2LocalUploads reports whether any local-first upload item has not yet
-// been uploaded and verified in R2 (excluding expired RECEIVED placeholders and terminal states).
+// been uploaded and verified in R2.
+//
+// Files already received on disk (STAGING, STAGED_LOCALLY, UPLOADING_TO_R2, UPLOADED_TO_R2)
+// always block until they reach R2_VERIFIED or terminal FAILED.
+// Un-sent RECEIVED placeholders only block while unexpired AND their batch still shows
+// recent client upload activity (within 60s), so a single skipped/cancelled/client-failed
+// item never stalls the Immich scan for 10+ minutes.
 func (s *Store) HasPendingPreR2LocalUploads(ctx context.Context, now time.Time) (bool, error) {
+	nowUnix := now.UTC().Unix()
+	activeCutoff := now.UTC().Add(-60 * time.Second).Unix()
 	var exists int
 	err := s.db.QueryRowContext(ctx, `
 SELECT EXISTS(
@@ -901,12 +909,26 @@ SELECT EXISTS(
 	WHERE upload_mode = ?
 	  AND (
 		lifecycle_state IN (?, ?, ?, ?)
-		OR (lifecycle_state = ? AND expires_at > ?)
+		OR (
+			lifecycle_state = ?
+			AND expires_at > ?
+			AND EXISTS (
+				SELECT 1 FROM upload_items AS b
+				WHERE b.batch_id = upload_items.batch_id
+				  AND b.upload_mode = ?
+				  AND (
+					b.lifecycle_state = ?
+					OR COALESCE(b.staged_at, b.created_at) >= ?
+				  )
+			)
+		)
 	  )
 )`,
 		UploadModeLocal,
 		LifecycleStaging, LifecycleStagedLocally, LifecycleUploadingToR2, LifecycleUploadedToR2,
-		LifecycleReceived, now.UTC().Unix(),
+		LifecycleReceived, nowUnix,
+		UploadModeLocal,
+		LifecycleStaging, activeCutoff,
 	).Scan(&exists)
 	return exists != 0, err
 }

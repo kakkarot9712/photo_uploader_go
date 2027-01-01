@@ -76,6 +76,7 @@ type LocalPipeline struct {
 	mu       sync.Mutex
 
 	lastOrphanScan time.Time
+	lastDeferLog   time.Time
 }
 
 var (
@@ -440,21 +441,29 @@ func (p *LocalPipeline) RunOnce(ctx context.Context) {
 	// Phase 2: Only refresh rclone cache and trigger Immich scan AFTER ALL local-mode
 	// uploads have been uploaded and verified in R2 (with local copies still preserved).
 	if !ranPreR2 && ctx.Err() == nil {
-		hasPendingPreR2, pErr := p.store.HasPendingPreR2LocalUploads(ctx, p.now())
+		nowCheck := p.now()
+		hasPendingPreR2, pErr := p.store.HasPendingPreR2LocalUploads(ctx, nowCheck)
 		if pErr != nil {
 			p.logger.Warn("failed to check pending pre-R2 local uploads", slog.String("error", pErr.Error()))
 		} else if hasPendingPreR2 {
-			p.logger.Debug("deferring immich scan until all staged files are verified in R2")
+			if ready, rErr := p.store.ListItemsByLifecycleStates(ctx, readyForScanLifecycleStates, nowCheck, 1); rErr == nil && len(ready) > 0 {
+				if p.lastDeferLog.IsZero() || nowCheck.Sub(p.lastDeferLog) >= 30*time.Second {
+					p.lastDeferLog = nowCheck
+					p.logger.Info("deferring immich scan until remaining staged files are verified in R2")
+				}
+			}
 		} else {
-			p.runScanSubmissionPhase(ctx, p.now())
+			p.lastDeferLog = time.Time{}
+			p.runScanSubmissionPhase(ctx, nowCheck)
 		}
 	} else if ranPreR2 && ctx.Err() == nil {
-		// Re-wake promptly so remaining R2 uploads (or Phase 2 once all are R2-verified)
-		// run without waiting a full PollInterval.
-		if more, mErr := p.store.HasPendingPreR2LocalUploads(ctx, p.now()); mErr == nil {
-			if more {
-				p.Wake()
-			} else if ready, rErr := p.store.ListItemsByLifecycleStates(ctx, readyForScanLifecycleStates, p.now(), 1); rErr == nil && len(ready) > 0 {
+		// Re-wake immediately ONLY when there is actually runnable work ready right now
+		// (avoids spinning at 100% CPU while an item waits on retry backoff or RECEIVED).
+		nowCheck := p.now()
+		if readyPre, rErr := p.store.ListItemsByLifecycleStates(ctx, preR2LifecycleStates, nowCheck, 1); rErr == nil && len(readyPre) > 0 {
+			p.Wake()
+		} else if more, mErr := p.store.HasPendingPreR2LocalUploads(ctx, nowCheck); mErr == nil && !more {
+			if readyScan, sErr := p.store.ListItemsByLifecycleStates(ctx, readyForScanLifecycleStates, nowCheck, 1); sErr == nil && len(readyScan) > 0 {
 				p.Wake()
 			}
 		}
