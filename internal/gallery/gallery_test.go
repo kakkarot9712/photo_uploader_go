@@ -1380,6 +1380,21 @@ func TestWorkerUsesTargetedRefreshAndFallsBackToForget(t *testing.T) {
 	if im.scanCalls.Load() != 2 {
 		t.Fatalf("expected no immich scan when both refresh and forget fail, got %d", im.scanCalls.Load())
 	}
+
+	// Manual full refresh (empty paths) failure must NOT call full vfs/forget (preserves warm VFS cache) and still triggers scan.
+	rc.mu.Lock()
+	rc.forgetErr = nil
+	forgetBefore := rc.forgetCalls.Load()
+	rc.mu.Unlock()
+	if err := w.executeSync(ctx, "manual", nil); err != nil {
+		t.Fatalf("expected manual full refresh failure to preserve cache and proceed to scan, got %v", err)
+	}
+	if im.scanCalls.Load() != 3 {
+		t.Fatalf("expected scan to run on manual sync even when full refresh failed, got %d", im.scanCalls.Load())
+	}
+	if rc.forgetCalls.Load() != forgetBefore {
+		t.Fatalf("manual full refresh failure must not wipe entire cache with vfs/forget (before=%d after=%d)", forgetBefore, rc.forgetCalls.Load())
+	}
 }
 
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {

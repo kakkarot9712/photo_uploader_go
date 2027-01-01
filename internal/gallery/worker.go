@@ -71,6 +71,7 @@ type Worker struct {
 	r2Prefix        string
 	albumSyncDelays []time.Duration
 	uploadsActiveFn func(ctx context.Context) (bool, error)
+	cacheWarmer     *CacheWarmer
 	now             func() time.Time
 
 	mu                    sync.Mutex
@@ -189,6 +190,32 @@ func (w *Worker) SetClock(fn func() time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.now = fn
+}
+
+// SetCacheWarmer attaches the startup CacheWarmer so manual full scans do not
+// stack a duplicate recursive vfs/refresh while startup warming is running or just finished.
+func (w *Worker) SetCacheWarmer(cw *CacheWarmer) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.cacheWarmer = cw
+}
+
+func (w *Worker) shouldSkipFullRefresh() bool {
+	w.mu.Lock()
+	cw := w.cacheWarmer
+	now := w.now()
+	w.mu.Unlock()
+	if cw == nil {
+		return false
+	}
+	st := cw.Status()
+	if st.State == "warming" {
+		return true
+	}
+	if st.State == "ready" && st.LastWarmedAt != nil && now.Sub(*st.LastWarmedAt) < 2*time.Minute {
+		return true
+	}
+	return false
 }
 
 // SetUploadsActiveCheck overrides the default SQLite check used to defer Immich
@@ -580,32 +607,48 @@ func (w *Worker) executeSync(ctx context.Context, reason string, paths []string)
 
 	// Refresh only the affected directories (non-recursively) instead of wiping
 	// the entire VFS directory cache with vfs/forget. Fall back to vfs/forget
-	// only if vfs/refresh fails.
+	// only for targeted refreshes (len(paths) > 0). Never wipe the entire VFS
+	// cache on a failed/timed-out full recursive refresh because that forces
+	// Immich to crawl the entire R2 bucket cold over HTTP.
 	stageStart = w.now()
-	if err := w.rclone.Refresh(ctx, paths); err != nil {
-		w.logger.Warn("gallery sync stage failed: vfs/refresh failed; falling back to vfs/forget",
+	if len(paths) == 0 && w.shouldSkipFullRefresh() {
+		w.logger.Info("gallery sync stage skipped: startup VFS cache warm is active or recently completed",
 			slog.String("stage", "rclone_vfs_refresh"),
 			slog.String("reason", reason),
-			slog.Int("affected_paths", len(paths)),
-			slog.Duration("duration", w.now().Sub(stageStart)),
-			slog.String("error", err.Error()),
 		)
-		forgetStart := w.now()
-		if forgetErr := w.rclone.Forget(ctx, paths); forgetErr != nil {
-			w.logger.Warn("gallery sync stage failed",
+	} else if err := w.rclone.Refresh(ctx, paths); err != nil {
+		if len(paths) == 0 {
+			w.logger.Warn("gallery sync stage warning: full vfs/refresh failed; skipping vfs/forget to preserve warm cache and proceeding with scan",
+				slog.String("stage", "rclone_vfs_refresh"),
+				slog.String("reason", reason),
+				slog.Duration("duration", w.now().Sub(stageStart)),
+				slog.String("error", err.Error()),
+			)
+		} else {
+			w.logger.Warn("gallery sync stage failed: vfs/refresh failed; falling back to vfs/forget",
+				slog.String("stage", "rclone_vfs_refresh"),
+				slog.String("reason", reason),
+				slog.Int("affected_paths", len(paths)),
+				slog.Duration("duration", w.now().Sub(stageStart)),
+				slog.String("error", err.Error()),
+			)
+			forgetStart := w.now()
+			if forgetErr := w.rclone.Forget(ctx, paths); forgetErr != nil {
+				w.logger.Warn("gallery sync stage failed",
+					slog.String("stage", "rclone_vfs_forget"),
+					slog.String("reason", reason),
+					slog.Duration("duration", w.now().Sub(forgetStart)),
+					slog.String("error", forgetErr.Error()),
+				)
+				return err
+			}
+			w.logger.Info("gallery sync stage passed (fallback)",
 				slog.String("stage", "rclone_vfs_forget"),
 				slog.String("reason", reason),
+				slog.Int("affected_paths", len(paths)),
 				slog.Duration("duration", w.now().Sub(forgetStart)),
-				slog.String("error", forgetErr.Error()),
 			)
-			return err
 		}
-		w.logger.Info("gallery sync stage passed (fallback)",
-			slog.String("stage", "rclone_vfs_forget"),
-			slog.String("reason", reason),
-			slog.Int("affected_paths", len(paths)),
-			slog.Duration("duration", w.now().Sub(forgetStart)),
-		)
 	} else {
 		w.logger.Info("gallery sync stage passed",
 			slog.String("stage", "rclone_vfs_refresh"),

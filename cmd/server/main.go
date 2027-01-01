@@ -158,6 +158,7 @@ func runServer() error {
 	}
 
 	cacheWarmer := gallery.NewCacheWarmer(rcloneClient, logger)
+	syncWorker.SetCacheWarmer(cacheWarmer)
 	cacheWarmer.Start(ctx)
 
 	authSvc := auth.NewService(st, cfg.AdminUsername, cfg.AdminPasswordHash, cfg.SessionSecret, cfg.SessionTTL)

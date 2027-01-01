@@ -389,6 +389,10 @@ func (c *RcloneClient) Forget(ctx context.Context, objectKeys []string) error {
 // missing from the VFS cache are resolved via their nearest cached ancestor.
 // When objectKeys is empty (e.g. a manual full scan), the full VFS is refreshed recursively.
 func (c *RcloneClient) Refresh(ctx context.Context, objectKeys []string) error {
+	if len(objectKeys) == 0 {
+		// Full recursive refresh can exceed the default 30s request timeout on large buckets.
+		return c.WarmCache(ctx)
+	}
 	return c.refreshWithClient(ctx, c.httpClient, objectKeys)
 }
 
