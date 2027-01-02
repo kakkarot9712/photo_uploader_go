@@ -177,6 +177,7 @@ func runServer() error {
 
 	var localPipeline *upload.LocalPipeline
 	if cfg.LocalStagingEnabled {
+		syncWorker.SetLocalStagingPath(cfg.LocalStagingPath)
 		stagingMgr, err := staging.NewManager(staging.Config{
 			StagingPath:      cfg.LocalStagingPath,
 			TempPath:         cfg.LocalStagingTempPath,

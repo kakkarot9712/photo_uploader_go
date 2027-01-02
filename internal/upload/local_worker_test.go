@@ -239,7 +239,7 @@ func makeJPEG(n int) []byte {
 
 func TestLocalPipelineFullHappyPath(t *testing.T) {
 	ctx := context.Background()
-	st, svc, pipe, obj, mgr, mounts, immich, gal, rcloneDir, unionDir := setupLocalEnv(t)
+	st, svc, pipe, obj, mgr, mounts, _, gal, rcloneDir, unionDir := setupLocalEnv(t)
 
 	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 	pipe.SetClock(func() time.Time { return now })
@@ -271,77 +271,53 @@ func TestLocalPipelineFullHappyPath(t *testing.T) {
 		t.Fatalf("expected idempotent StageItemContent response, got %v, %v", dupView, err)
 	}
 
-	// Populate fake rclone and union mount files so mount confirmation succeeds.
-	for _, mnt := range []string{rcloneDir, unionDir} {
-		dst := filepath.Join(mnt, filepath.FromSlash(f.ObjectKey))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(dst, data, 0o644); err != nil {
-			t.Fatal(err)
-		}
+	// File MUST stay hidden in TempPath before R2 upload finishes (never visible in StagingPath/mergerfs).
+	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected file NOT yet published to StagingPath before R2 upload, err=%v", err)
+	}
+	stagedItem, _ := st.GetUploadItem(ctx, f.UploadID)
+	if !mgr.IsTempFile(stagedItem.LocalStagingPath) {
+		t.Fatalf("expected LocalStagingPath inside TempPath, got %q", stagedItem.LocalStagingPath)
 	}
 
-	// Tick 1: STAGED_LOCALLY -> UPLOADING_TO_R2 -> UPLOADED_TO_R2 -> R2_VERIFIED (multipart ETag allowed!)
+	// Single tick: STAGED_LOCALLY (temp) -> UPLOADING_TO_R2 -> UPLOADED_TO_R2 -> R2 verified ->
+	// atomic move temp -> StagingPath -> COMPLETED. Zero Immich/rclone calls!
 	pipe.RunOnce(ctx)
 	item, _ := st.GetUploadItem(ctx, f.UploadID)
-	if item.LifecycleState != store.LifecycleR2Verified {
-		t.Fatalf("expected R2_VERIFIED, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
+	if item.LifecycleState != store.LifecycleCompleted {
+		t.Fatalf("expected COMPLETED after R2 verification & publish, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
 	}
 	if item.Status != store.ItemStatusCompleted {
 		t.Fatalf("expected ItemStatusCompleted once R2 verified, got %s", item.Status)
 	}
-
-	// Tick 2: R2_VERIFIED -> CACHE_REFRESHED -> IMMICH_SCAN_QUEUED
-	pipe.RunOnce(ctx)
-	item, _ = st.GetUploadItem(ctx, f.UploadID)
-	if item.LifecycleState != store.LifecycleImmichScanQueued {
-		t.Fatalf("expected IMMICH_SCAN_QUEUED, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
+	if item.R2VerifiedAt == nil {
+		t.Fatalf("expected R2VerifiedAt populated")
 	}
-	if gal.calls != 1 || mounts.refreshCalls != 1 {
-		t.Fatalf("expected 1 scan & 1 targeted refresh, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
+	if item.LocalCleanupStatus != store.CleanupStatusStaged {
+		t.Fatalf("expected local copy retained as staged for manual flush, got %s", item.LocalCleanupStatus)
 	}
-
-	// Simulate Immich asset discovery & completed metadata/thumbnails/previews.
-	immich.asset = &gallery.AssetDetail{
-		ID:               "immich-asset-123",
-		OriginalFileName: filepath.Base(f.ObjectKey),
-		OriginalPath:     "/external/photos/" + f.ObjectKey,
-		HasMetadata:      true,
-		Thumbhash:        "abc123thumbhash",
+	if gal.calls != 0 || mounts.refreshCalls != 0 {
+		t.Fatalf("expected 0 automatic Immich/rclone calls, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
 	}
-	immich.thumbOK = true
-	immich.prevOK = true
-
-	// Tick 3: IMMICH_SCAN_QUEUED -> IMMICH_PROCESSING -> LOCAL_CLEANUP_PENDING
-	now = now.Add(2 * time.Second)
-	pipe.RunOnce(ctx)
-	item, _ = st.GetUploadItem(ctx, f.UploadID)
-	if item.LifecycleState != store.LifecycleLocalCleanupPending {
-		t.Fatalf("expected LOCAL_CLEANUP_PENDING, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
-	}
-	if item.ImmichAssetID != "immich-asset-123" || item.ThumbnailStatus != store.ThumbnailStatusReady {
-		t.Fatalf("unexpected immich fields: id=%s thumb=%s", item.ImmichAssetID, item.ThumbnailStatus)
-	}
-
-	// Tick 4: LOCAL_CLEANUP_PENDING -> COMPLETED (local file deleted, R2 + union intact!)
-	now = now.Add(1 * time.Second)
-	pipe.RunOnce(ctx)
-	item, _ = st.GetUploadItem(ctx, f.UploadID)
-	if item.LifecycleState != store.LifecycleCompleted {
-		t.Fatalf("expected COMPLETED, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
-	}
-	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, 0); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected local staged file removed, err=%v", err)
+	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
+		t.Fatalf("expected verified file published to StagingPath, err=%v", err)
 	}
 	if _, err := obj.HeadObject(ctx, f.ObjectKey); err != nil {
-		t.Fatalf("R2 original must never be deleted by staging cleanup: %v", err)
+		t.Fatalf("expected object in R2: %v", err)
 	}
+	// Further ticks must never delete the local copy automatically.
+	now = now.Add(2 * time.Hour)
+	pipe.RunOnce(ctx)
+	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
+		t.Fatalf("local copy must remain on disk until manual flush: %v", err)
+	}
+	_ = rcloneDir
+	_ = unionDir
 }
 
 func TestLocalPipelineRetainsFileOnFailuresAndTimeouts(t *testing.T) {
 	ctx := context.Background()
-	st, svc, pipe, obj, mgr, mounts, immich, gal, rcloneDir, _ := setupLocalEnv(t)
+	st, svc, pipe, obj, mgr, mounts, _, gal, _, _ := setupLocalEnv(t)
 	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 	pipe.SetClock(func() time.Time { return now })
 	svc.SetClock(func() time.Time { return now })
@@ -355,58 +331,43 @@ func TestLocalPipelineRetainsFileOnFailuresAndTimeouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tempItem, _ := st.GetUploadItem(ctx, f.UploadID)
 
-	// 1. R2 upload failure keeps staged file.
+	// 1. Repeated R2 upload failures (> MaxR2Retries) keep file hidden in TempPath and keep retrying (never terminal FAILED).
 	obj.putErr = errors.New("r2 transient outage")
-	pipe.RunOnce(ctx)
-	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
-		t.Fatalf("staged file must be retained on R2 upload failure: %v", err)
+	for i := 0; i < 10; i++ {
+		pipe.RunOnce(ctx)
+		now = now.Add(20 * time.Minute)
+	}
+	item, _ := st.GetUploadItem(ctx, f.UploadID)
+	if item.LifecycleState == store.LifecycleFailed {
+		t.Fatalf("transient R2 upload failures must keep retrying instead of terminal FAILED")
+	}
+	if _, err := mgr.VerifyTempFile(tempItem.LocalStagingPath, int64(len(data))); err != nil {
+		t.Fatalf("temp file must be retained on R2 upload failure: %v", err)
+	}
+	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, 0); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed R2 upload must NEVER appear in mergerfs StagingPath, err=%v", err)
 	}
 	obj.putErr = nil
 
-	// Advance clock and recover from UPLOADING_TO_R2 -> R2_VERIFIED.
-	now = now.Add(time.Second)
-	pipe.RunOnce(ctx)
-	item, _ := st.GetUploadItem(ctx, f.UploadID)
-	if item.LifecycleState != store.LifecycleR2Verified {
-		t.Fatalf("expected recovery to R2_VERIFIED, got %s", item.LifecycleState)
-	}
-
-	// 2. Unhealthy mergerfs mount blocks Immich scan submission.
-	dst := filepath.Join(rcloneDir, filepath.FromSlash(f.ObjectKey))
-	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-	_ = os.WriteFile(dst, data, 0o644)
-	mounts.mergerFSErr = errors.New("mergerfs empty")
-	pipe.RunOnce(ctx)
-	if gal.calls != 0 {
-		t.Fatalf("must not trigger Immich scan when mergerfs mount is unhealthy")
-	}
-	mounts.mergerFSErr = nil
-
-	// Proceed to IMMICH_SCAN_QUEUED.
-	now = now.Add(time.Second)
+	// 2. Once R2 recovers, file uploads, verifies, publishes to StagingPath, and stops without touching Immich/rclone.
 	pipe.RunOnce(ctx)
 	item, _ = st.GetUploadItem(ctx, f.UploadID)
-	if item.LifecycleState != store.LifecycleImmichScanQueued {
-		t.Fatalf("expected IMMICH_SCAN_QUEUED, got %s", item.LifecycleState)
-	}
-
-	// 3. Immich processing timeout MUST retain local staged file (never delete).
-	immich.asset = nil
-	now = now.Add(10 * time.Minute)
-	pipe.RunOnce(ctx)
-	item, _ = st.GetUploadItem(ctx, f.UploadID)
-	if item.ThumbnailStatus != store.ThumbnailStatusUnverified || item.LocalCleanupStatus != store.CleanupStatusRetained {
-		t.Fatalf("expected unverified/retained after timeout, got thumb=%s cleanup=%s", item.ThumbnailStatus, item.LocalCleanupStatus)
+	if item.LifecycleState != store.LifecycleCompleted {
+		t.Fatalf("expected COMPLETED after R2 recovery, got %s (err=%s)", item.LifecycleState, item.LastErrorDetail)
 	}
 	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
-		t.Fatalf("staged file must never be deleted on processing timeout: %v", err)
+		t.Fatalf("expected file published to StagingPath after R2 recovery: %v", err)
+	}
+	if gal.calls != 0 || mounts.refreshCalls != 0 {
+		t.Fatalf("expected 0 automatic Immich/rclone calls, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
 	}
 }
 
 func TestLocalPipelineRetainsWhenR2UnavailableDuringCleanup(t *testing.T) {
 	ctx := context.Background()
-	st, svc, pipe, obj, mgr, _, immich, _, rcloneDir, unionDir := setupLocalEnv(t)
+	st, svc, pipe, obj, mgr, _, _, _, _, _ := setupLocalEnv(t)
 	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 	pipe.SetClock(func() time.Time { return now })
 	svc.SetClock(func() time.Time { return now })
@@ -417,40 +378,23 @@ func TestLocalPipelineRetainsWhenR2UnavailableDuringCleanup(t *testing.T) {
 	}, store.UploadModeLocal)
 	f := batch.Files[0]
 	_, _ = svc.StageItemContent(ctx, batch.BatchID, f.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data)))
-	for _, mnt := range []string{rcloneDir, unionDir} {
-		dst := filepath.Join(mnt, filepath.FromSlash(f.ObjectKey))
-		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-		_ = os.WriteFile(dst, data, 0o644)
-	}
-	immich.asset = &gallery.AssetDetail{
-		ID:           "asset-3",
-		OriginalPath: "/external/photos/" + f.ObjectKey,
-		HasMetadata:  true,
-		Thumbhash:    "hash",
-	}
-	immich.thumbOK = true
-	immich.prevOK = true
-
-	// Drive to LOCAL_CLEANUP_PENDING.
-	for i := 0; i < 3; i++ {
-		now = now.Add(2 * time.Second)
-		pipe.RunOnce(ctx)
-	}
-	item, _ := st.GetUploadItem(ctx, f.UploadID)
-	if item.LifecycleState != store.LifecycleLocalCleanupPending {
-		t.Fatalf("expected LOCAL_CLEANUP_PENDING, got %s", item.LifecycleState)
-	}
-
-	// Simulate R2 outage during cleanup check -> MUST retain local copy.
-	obj.headErr = errors.New("r2 unreachable")
-	now = now.Add(2 * time.Second)
 	pipe.RunOnce(ctx)
-	item, _ = st.GetUploadItem(ctx, f.UploadID)
-	if item.LocalCleanupStatus != store.CleanupStatusRetained {
-		t.Fatalf("expected retained cleanup status, got %s", item.LocalCleanupStatus)
+	item, _ := st.GetUploadItem(ctx, f.UploadID)
+	if item.LifecycleState != store.LifecycleCompleted {
+		t.Fatalf("expected COMPLETED, got %s", item.LifecycleState)
+	}
+
+	// Simulate R2 outage during manual flush -> MUST retain local copy.
+	obj.headErr = errors.New("r2 unreachable")
+	res, err := pipe.FlushSafeStaging(ctx)
+	if err != nil {
+		t.Fatalf("FlushSafeStaging failed: %v", err)
+	}
+	if res.RemovedFiles != 0 || res.SkippedUnverifiedCount != 1 {
+		t.Fatalf("expected file skipped when R2 unavailable, got %+v", res)
 	}
 	if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
-		t.Fatalf("local file must be retained when R2 unavailable during cleanup: %v", err)
+		t.Fatalf("local file must be retained when R2 unavailable during flush: %v", err)
 	}
 }
 
@@ -476,19 +420,23 @@ func TestLocalPipelineFlushSafeStagingRemovesOnlyR2Verified(t *testing.T) {
 		it, _ := st.GetUploadItem(ctx, verifiedFile.UploadID)
 		return *it
 	}())
+	unverifiedItem, _ := st.GetUploadItem(ctx, unverifiedFile.UploadID)
+	// Age temp file mtime far in the past to confirm manual flush STILL protects DB-tracked temp files!
+	oldTime := now.Add(-48 * time.Hour)
+	_ = os.Chtimes(unverifiedItem.LocalStagingPath, oldTime, oldTime)
 
 	res, err := pipe.FlushSafeStaging(ctx)
 	if err != nil {
 		t.Fatalf("FlushSafeStaging failed: %v", err)
 	}
-	if res.RemovedFiles != 1 || res.SkippedUnverifiedCount != 1 || res.FailedCount != 0 {
+	if res.RemovedFiles != 1 || res.SkippedUnverifiedCount != 1 || res.FailedCount != 0 || res.TempFilesRemoved != 0 {
 		t.Fatalf("unexpected flush result: %+v", res)
 	}
 	if _, _, err := mgr.VerifyStagedFile("", verifiedFile.ObjectKey, 0); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected verified local copy removed, err=%v", err)
 	}
-	if _, _, err := mgr.VerifyStagedFile("", unverifiedFile.ObjectKey, int64(len(data))); err != nil {
-		t.Fatalf("unverified local copy must be preserved: %v", err)
+	if _, err := mgr.VerifyTempFile(unverifiedItem.LocalStagingPath, int64(len(data))); err != nil {
+		t.Fatalf("unverified temp copy must be preserved across flush: %v", err)
 	}
 	if _, err := obj.HeadObject(ctx, verifiedFile.ObjectKey); err != nil {
 		t.Fatalf("R2 object must never be deleted by staging flush: %v", err)
@@ -497,7 +445,7 @@ func TestLocalPipelineFlushSafeStagingRemovesOnlyR2Verified(t *testing.T) {
 
 func TestLocalPipelineUploadsAllFilesToR2BeforeImmichScanTrigger(t *testing.T) {
 	ctx := context.Background()
-	st, svc, pipe, obj, mgr, mounts, _, gal, rcloneDir, unionDir := setupLocalEnv(t)
+	st, svc, pipe, obj, mgr, mounts, _, gal, _, _ := setupLocalEnv(t)
 	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 	pipe.SetClock(func() time.Time { return now })
 	svc.SetClock(func() time.Time { return now })
@@ -516,71 +464,28 @@ func TestLocalPipelineUploadsAllFilesToR2BeforeImmichScanTrigger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBatchWithMode failed: %v", err)
 	}
-
-	// Stage only the first 5 files; leave file 6 in unexpired RECEIVED state.
-	for i := range 5 {
-		f := batch.Files[i]
+	for _, f := range batch.Files {
 		if _, err := svc.StageItemContent(ctx, batch.BatchID, f.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data))); err != nil {
-			t.Fatalf("StageItemContent %d failed: %v", i, err)
-		}
-		for _, mnt := range []string{rcloneDir, unionDir} {
-			dst := filepath.Join(mnt, filepath.FromSlash(f.ObjectKey))
-			_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-			_ = os.WriteFile(dst, data, 0o644)
+			t.Fatal(err)
 		}
 	}
 
-	// Run multiple ticks: all 5 staged files MUST upload & verify in R2 while remaining on local disk,
-	// and Immich scan MUST stay blocked while file 6 is still RECEIVED.
-	for range 3 {
-		pipe.RunOnce(ctx)
-	}
-	for i := range 5 {
-		f := batch.Files[i]
-		it, _ := st.GetUploadItem(ctx, f.UploadID)
-		if it.LifecycleState != store.LifecycleR2Verified {
-			t.Fatalf("file %d expected R2_VERIFIED, got %s", i, it.LifecycleState)
+	pipe.RunOnce(ctx)
+	pipe.RunOnce(ctx)
+	for i, f := range batch.Files {
+		item, _ := st.GetUploadItem(ctx, f.UploadID)
+		if item.LifecycleState != store.LifecycleCompleted {
+			t.Fatalf("file %d expected COMPLETED, got %s", i, item.LifecycleState)
 		}
 		if _, err := obj.HeadObject(ctx, f.ObjectKey); err != nil {
-			t.Fatalf("file %d must exist in R2: %v", i, err)
+			t.Fatalf("file %d missing in R2: %v", i, err)
 		}
 		if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
-			t.Fatalf("file %d must remain in local storage before scan: %v", i, err)
+			t.Fatalf("file %d expected published to StagingPath: %v", i, err)
 		}
 	}
 	if gal.calls != 0 || mounts.refreshCalls != 0 {
-		t.Fatalf("must not refresh cache or trigger Immich scan while uploads remain, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
-	}
-
-	// Now stage file 6 and verify tick 1 uploads file 6 to R2 (still no scan),
-	// and tick 2 performs ONE batched cache refresh + ONE Immich scan for ALL 6 files!
-	f6 := batch.Files[5]
-	if _, err := svc.StageItemContent(ctx, batch.BatchID, f6.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data))); err != nil {
-		t.Fatalf("StageItemContent 6 failed: %v", err)
-	}
-	for _, mnt := range []string{rcloneDir, unionDir} {
-		dst := filepath.Join(mnt, filepath.FromSlash(f6.ObjectKey))
-		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-		_ = os.WriteFile(dst, data, 0o644)
-	}
-
-	pipe.RunOnce(ctx) // uploads file 6 to R2 -> R2_VERIFIED
-	if gal.calls != 0 {
-		t.Fatalf("must not trigger Immich scan in the same tick before final R2 verification completes, got %d", gal.calls)
-	}
-
-	pipe.RunOnce(ctx) // all 6 are now R2_VERIFIED -> 1 batched refresh + 1 scan for all 6!
-	if gal.calls != 1 || mounts.refreshCalls != 1 {
-		t.Fatalf("expected 1 scan & 1 batched refresh for all 6 files, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
-	}
-	if len(gal.keys) != 6 {
-		t.Fatalf("expected all 6 keys passed to Immich scan, got %d", len(gal.keys))
-	}
-	for i := range 6 {
-		f := batch.Files[i]
-		if _, _, err := mgr.VerifyStagedFile("", f.ObjectKey, int64(len(data))); err != nil {
-			t.Fatalf("file %d must still be kept in local storage during Immich scan: %v", i, err)
-		}
+		t.Fatalf("expected 0 automatic Immich/rclone calls, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
 	}
 }
 
@@ -626,8 +531,11 @@ func TestLocalPipelineFlushSafeStagingRunsConcurrentlyAndRespectsBudget(t *testi
 		if i < 8 && !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("verified file %d should be removed locally, err=%v", i, err)
 		}
-		if i >= 8 && err != nil {
-			t.Fatalf("unverified file %d must stay locally, err=%v", i, err)
+		if i >= 8 {
+			it, _ := st.GetUploadItem(ctx, f.UploadID)
+			if _, tErr := mgr.VerifyTempFile(it.LocalStagingPath, int64(len(data))); tErr != nil {
+				t.Fatalf("unverified file %d must stay safely in temp dir, err=%v", i, tErr)
+			}
 		}
 		if i < 8 {
 			if _, headErr := obj.HeadObject(ctx, f.ObjectKey); headErr != nil {
@@ -637,48 +545,35 @@ func TestLocalPipelineFlushSafeStagingRunsConcurrentlyAndRespectsBudget(t *testi
 	}
 }
 
-func TestLocalPipelineStaleReceivedItemDoesNotBlockImmichScan(t *testing.T) {
+func TestLocalPipelineFlushSafeStagingRemovesOrphanOnDiskOnlyWhenVerifiedInR2(t *testing.T) {
 	ctx := context.Background()
-	_, svc, pipe, _, _, mounts, _, gal, rcloneDir, unionDir := setupLocalEnv(t)
-	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
-	pipe.SetClock(func() time.Time { return now })
-	svc.SetClock(func() time.Time { return now })
-
+	_, _, pipe, obj, mgr, _, _, _, _, _ := setupLocalEnv(t)
 	data := makeJPEG(1024)
-	batch, err := svc.CreateBatchWithMode(ctx, []CreateFileRequest{
-		{Filename: "ok.jpg", ContentType: "image/jpeg", Size: int64(len(data)), Folder: "Trips/Goa"},
-		{Filename: "abandoned.jpg", ContentType: "image/jpeg", Size: int64(len(data)), Folder: "Trips/Goa"},
-	}, store.UploadModeLocal)
+
+	inR2Key := "orphan/in-r2.jpg"
+	notInR2Key := "orphan/local-only.jpg"
+	for _, k := range []string{inR2Key, notInR2Key} {
+		dst := filepath.Join(mgr.StagingPath(), filepath.FromSlash(k))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	obj.objects[inR2Key] = memObject{data: data, contentType: "image/jpeg", etag: `"etag"`, modTime: time.Now().UTC()}
+
+	res, err := pipe.FlushSafeStaging(ctx)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("FlushSafeStaging failed: %v", err)
 	}
-	okFile := batch.Files[0]
-	if _, err := svc.StageItemContent(ctx, batch.BatchID, okFile.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data))); err != nil {
-		t.Fatal(err)
+	if res.RemovedFiles != 1 || res.SkippedUnverifiedCount != 1 {
+		t.Fatalf("unexpected orphan flush result: %+v", res)
 	}
-	for _, mnt := range []string{rcloneDir, unionDir} {
-		dst := filepath.Join(mnt, filepath.FromSlash(okFile.ObjectKey))
-		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-		_ = os.WriteFile(dst, data, 0o644)
+	if _, _, err := mgr.VerifyStagedFile("", inR2Key, 0); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected R2-verified orphan removed from staging, err=%v", err)
 	}
-
-	// Upload okFile to R2 while abandoned.jpg stays in RECEIVED.
-	pipe.RunOnce(ctx)
-	if gal.calls != 0 {
-		t.Fatalf("expected scan deferred initially while batch is fresh")
-	}
-
-	// Still within 60s of batch activity -> scan waits for abandoned.jpg.
-	now = now.Add(30 * time.Second)
-	pipe.RunOnce(ctx)
-	if gal.calls != 0 {
-		t.Fatalf("expected scan still deferred within 60s client activity window")
-	}
-
-	// After >60s with no client upload activity -> abandoned RECEIVED item must NOT block Immich scan!
-	now = now.Add(35 * time.Second)
-	pipe.RunOnce(ctx)
-	if gal.calls != 1 || mounts.refreshCalls != 1 {
-		t.Fatalf("expected scan triggered after stale RECEIVED window expired, got scan=%d refresh=%d", gal.calls, mounts.refreshCalls)
+	if _, _, err := mgr.VerifyStagedFile("", notInR2Key, int64(len(data))); err != nil {
+		t.Fatalf("expected local-only orphan retained safely: %v", err)
 	}
 }

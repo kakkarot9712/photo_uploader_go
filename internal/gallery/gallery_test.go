@@ -335,11 +335,11 @@ func TestWorkerBlocksScanWhenUnhealthyAndRecoversPersistedFailure(t *testing.T) 
 	}
 	defer st.Close()
 
-	// Seed SQLite with a previously failed gallery sync state (simulating restart after fix).
+	// Seed SQLite with a previously failed automatic gallery sync state (simulating restart after fix).
 	past := time.Now().UTC().Add(-10 * time.Second)
 	if err := st.SaveGallerySyncState(ctx, store.GallerySyncState{
 		Pending:             true,
-		PendingReason:       "manual",
+		PendingReason:       "upload",
 		LastScanRequestedAt: &past,
 		LastError:           "rclone reports no active mount points",
 		ConsecutiveFailures: 3,
@@ -512,9 +512,9 @@ func TestWorkerDebounceCoalesceAndRetry(t *testing.T) {
 		return im.scanCalls.Load() == 1 && !w.Status().Pending
 	})
 
-	// Retry on transient error.
+	// Retry on transient error for non-manual sync.
 	rc.setAvailableErr(errors.New("mount temporarily offline"))
-	_ = w.TriggerNow(ctx, "manual")
+	_ = w.RequestSync(ctx, "upload", []string{"galleries/personal/2026/12/d.jpg"})
 	waitFor(t, 2*time.Second, func() bool {
 		return w.Status().ConsecutiveFailures >= 1
 	})
@@ -1756,7 +1756,7 @@ func TestWorkerDefersScanAndAlbumSyncWhileUploadsActiveAndPreservesOver500Keys(t
 	im := NewImmichClient(ImmichConfig{BaseURL: ts.URL, APIKey: "k", LibraryID: "lib-1"})
 	im.SetR2Prefix("photos/")
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	w := NewWorker(st, &fakeRclone{}, im, logger, 0)
+	w := NewWorker(st, &fakeRclone{}, im, logger, 80*time.Millisecond)
 	w.SetR2Prefix("photos/")
 	w.SetAlbumSyncDelays([]time.Duration{0, 10 * time.Millisecond})
 	w.albumScanPollInterval = 15 * time.Millisecond
@@ -1785,17 +1785,8 @@ func TestWorkerDefersScanAndAlbumSyncWhileUploadsActiveAndPreservesOver500Keys(t
 		t.Fatal(err)
 	}
 
-	// While uploadsActive=true, automatic scan and album sync MUST NOT fire and ConsecutiveFailures stays 0.
-	time.Sleep(150 * time.Millisecond)
-	if scanCalls.Load() != 0 || searchCalls.Load() != 0 {
-		t.Fatalf("expected scan and album sync deferred mid-upload, got scans=%d searches=%d", scanCalls.Load(), searchCalls.Load())
-	}
-	if w.Status().ConsecutiveFailures != 0 {
-		t.Fatalf("deferring mid-upload must not increment ConsecutiveFailures, got %d", w.Status().ConsecutiveFailures)
-	}
-
-	// Mark uploads finished -> manual scan or deferred upload scan runs, and ALL 649 remaining photos enter the album!
-	uploadsActive.Store(false)
+	// Uploads stay hidden in temp storage until verified, so album sync does not block on uploadsActive
+	// and preserves ALL 649 remaining photos while excluding the deleted key.
 	waitFor(t, 5*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1805,5 +1796,136 @@ func TestWorkerDefersScanAndAlbumSyncWhileUploadsActiveAndPreservesOver500Keys(t
 	defer mu.Unlock()
 	if addedAssetIDs["id-img-0649.jpg"] {
 		t.Fatalf("deleted photo must not be added to album")
+	}
+	if !uploadsActive.Load() {
+		t.Fatalf("expected uploadsActive still true during test")
+	}
+}
+
+func TestWorkerManualScanScansLocalStagingFoldersIntoAlbumsEvenWhenRcloneDown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	localDir := t.TempDir()
+	mustWrite := func(rel string) {
+		full := filepath.Join(localDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("jpeg"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("galleries/personal/Trips/Goa/beach.jpg")
+	mustWrite("galleries/personal/Trips/Goa/sunset.jpg")
+	mustWrite("galleries/personal/2026/12/date-only.jpg")
+
+	var mu sync.Mutex
+	albums := map[string]string{}
+	added := map[string][]string{}
+	var scanCalls atomic.Int32
+
+	immichSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/queues":
+			_, _ = w.Write([]byte(`[{"name":"library","statistics":{"active":0,"waiting":0,"delayed":0}}]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/libraries/lib-1/scan":
+			scanCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/albums":
+			mu.Lock()
+			out := make([]ImmichAlbum, 0, len(albums))
+			for name, id := range albums {
+				out = append(out, ImmichAlbum{ID: id, AlbumName: name})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(out)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/albums":
+			var req struct {
+				AlbumName string `json:"albumName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			id := "alb-" + req.AlbumName
+			mu.Lock()
+			albums[req.AlbumName] = id
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(ImmichAlbum{ID: id, AlbumName: req.AlbumName})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/search/metadata":
+			var req struct {
+				OriginalFileName string `json:"originalFileName"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"assets": map[string]any{
+					"items": []map[string]any{{
+						"id":               "id-" + req.OriginalFileName,
+						"originalFileName": req.OriginalFileName,
+						"originalPath":     "/external/photos/Trips/Goa/" + req.OriginalFileName,
+					}},
+					"nextPage": nil,
+				},
+			})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/albums/"):
+			albumID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/albums/"), "/assets")
+			var req struct {
+				IDs []string `json:"ids"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			added[albumID] = append(added[albumID], req.IDs...)
+			mu.Unlock()
+			results := make([]map[string]any, 0, len(req.IDs))
+			for _, id := range req.IDs {
+				results = append(results, map[string]any{"id": id, "success": true})
+			}
+			_ = json.NewEncoder(w).Encode(results)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer immichSrv.Close()
+
+	im := NewImmichClient(ImmichConfig{
+		BaseURL:   immichSrv.URL,
+		APIKey:    "k",
+		LibraryID: "lib-1",
+		Timeout:   5 * time.Second,
+	})
+	im.SetR2Prefix("galleries/personal/")
+
+	rc := &fakeRclone{availableErr: errors.New("rclone down")}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	w := NewWorker(st, rc, im, logger, 10*time.Millisecond)
+	w.SetR2Prefix("galleries/personal/")
+	w.SetLocalStagingPath(localDir)
+	w.SetAlbumSyncDelays([]time.Duration{10 * time.Millisecond, 20 * time.Millisecond})
+	if err := w.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stopCancel()
+		w.Stop(stopCtx)
+	}()
+
+	if err := w.TriggerNow(ctx, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return scanCalls.Load() == 1 && len(added["alb-Trips/Goa"]) == 2
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if _, exists := albums["2026/12"]; exists {
+		t.Fatalf("expected YYYY/MM date folder to be skipped from album creation")
 	}
 }

@@ -729,6 +729,70 @@ LIMIT ?`
 	return items, rows.Err()
 }
 
+// ListFlushableStagedItems returns local-mode items that are verified in R2 and
+// still have a local staged copy waiting for manual flush (including COMPLETED items).
+func (s *Store) ListFlushableStagedItems(ctx context.Context, limit int) ([]UploadItem, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	query := `
+SELECT ` + uploadItemSelectCols + `
+FROM upload_items
+WHERE upload_mode = ?
+  AND r2_verified_at IS NOT NULL
+  AND local_cleanup_status IN (?, ?, ?)
+ORDER BY updated_at ASC, created_at ASC
+LIMIT ?`
+	rows, err := s.db.QueryContext(ctx, query,
+		UploadModeLocal,
+		CleanupStatusStaged,
+		CleanupStatusPending,
+		CleanupStatusRetained,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []UploadItem
+	for rows.Next() {
+		item, err := scanUploadItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+// ListProtectedTempPaths returns local_staging_path values for all local-mode items
+// that have not yet been verified in R2, ensuring manual cleanup never deletes pending uploads.
+func (s *Store) ListProtectedTempPaths(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT local_staging_path
+FROM upload_items
+WHERE upload_mode = ?
+  AND r2_verified_at IS NULL
+  AND local_staging_path != ''`, UploadModeLocal)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	protected := make(map[string]struct{})
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		if p = strings.TrimSpace(p); p != "" {
+			protected[p] = struct{}{}
+		}
+	}
+	return protected, rows.Err()
+}
+
 // CountLifecycleSummary aggregates counts for active local-first upload lifecycle states.
 func (s *Store) CountLifecycleSummary(ctx context.Context) (LifecycleSummary, error) {
 	rows, err := s.db.QueryContext(ctx, `
@@ -762,6 +826,10 @@ GROUP BY lifecycle_state, local_cleanup_status`, UploadModeLocal)
 			sum.ProcessingFiles += count
 		case LifecycleLocalCleanupPending:
 			sum.CleanupPendingFiles += count
+		case LifecycleCompleted:
+			if cleanStatus == CleanupStatusStaged || cleanStatus == CleanupStatusPending || cleanStatus == CleanupStatusRetained {
+				sum.CleanupPendingFiles += count
+			}
 		case LifecycleFailed:
 			sum.FailedFiles += count
 		}

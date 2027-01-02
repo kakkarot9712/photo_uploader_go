@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -317,22 +316,12 @@ func (h *PhotoHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.uploadSvc.InvalidateUsageCache()
-	syncScheduled := false
-	syncErr := ""
-	if h.gallery != nil {
-		if err := h.gallery.RequestSync(r.Context(), "delete", []string{key}); err != nil {
-			syncErr = "failed to schedule gallery refresh"
-			h.logger.Error("failed to schedule gallery sync after deletion", slog.String("error", err.Error()))
-		} else {
-			syncScheduled = true
-		}
-	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
 		"photoId":              photoID,
-		"gallerySyncScheduled": syncScheduled,
-		"gallerySyncError":     syncErr,
+		"gallerySyncScheduled": false,
+		"gallerySyncError":     "",
 	})
 }
 
@@ -434,20 +423,8 @@ func (h *PhotoHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	syncScheduled := false
-	syncErr := ""
 	if len(deletedKeys) > 0 {
 		h.uploadSvc.InvalidateUsageCache()
-		if h.gallery != nil {
-			syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if err := h.gallery.RequestSync(syncCtx, "delete", deletedKeys); err != nil {
-				syncErr = "failed to schedule gallery refresh"
-				h.logger.Error("failed to schedule gallery sync after folder deletion", slog.String("error", err.Error()))
-			} else {
-				syncScheduled = true
-			}
-			cancel()
-		}
 	}
 
 	h.logger.Info("deleted folder from storage",
@@ -463,7 +440,7 @@ func (h *PhotoHandler) DeleteFolder(w http.ResponseWriter, r *http.Request) {
 		"deletedCount":         len(deletedKeys),
 		"failedCount":          failedCount,
 		"hasMore":              hasMore,
-		"gallerySyncScheduled": syncScheduled,
-		"gallerySyncError":     syncErr,
+		"gallerySyncScheduled": false,
+		"gallerySyncError":     "",
 	})
 }

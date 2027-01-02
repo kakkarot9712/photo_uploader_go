@@ -191,11 +191,12 @@ func (m *Manager) ResolvePath(prefix, objectKey string) (string, error) {
 	return cleanFull, nil
 }
 
-// StageStream streams bytes from r into a temp file outside the mergerfs-visible
+// StageToTemp streams bytes from r into a temp file outside the mergerfs-visible
 // staging root, computes SHA-256 and MD5 inline, validates exact size and media
-// magic bytes, checks storage capacity/free disk space, fsyncs, and atomically
-// renames the completed file into STAGING_PATH/<objectKey>.
-func (m *Manager) StageStream(
+// magic bytes, checks storage capacity/free disk space, and fsyncs the temp file.
+// The file remains hidden in TempPath until PublishTempFile moves it into
+// StagingPath after R2 upload and verification complete.
+func (m *Manager) StageToTemp(
 	ctx context.Context,
 	prefix, objectKey string,
 	r io.Reader,
@@ -329,27 +330,142 @@ func (m *Manager) StageStream(
 	if err := tmpFile.Close(); err != nil {
 		return nil, fmt.Errorf("close staging temp file: %w", err)
 	}
+	cleanupTmp = false
+
+	// Best-effort temp directory fsync so the pending file survives power loss.
+	if dirF, err := os.Open(m.tempPath); err == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
+	}
+
+	var modTime time.Time
+	if fi, err := os.Lstat(tempPath); err == nil {
+		modTime = fi.ModTime().UTC()
+	} else {
+		modTime = m.now()
+	}
+
+	return &StagedFile{
+		ObjectKey:    objectKey,
+		StagingPath:  tempPath,
+		Size:         written,
+		SHA256Hex:    hex.EncodeToString(shaHash.Sum(nil)),
+		MD5Hex:       hex.EncodeToString(md5Hash.Sum(nil)),
+		ModTime:      modTime,
+		DetectedMIME: detectedMIME,
+		Duration:     m.now().Sub(start),
+	}, nil
+}
+
+// IsTempFile reports whether p is a file strictly contained inside TempPath.
+func (m *Manager) IsTempFile(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	return strings.HasPrefix(clean, m.tempPath+string(os.PathSeparator))
+}
+
+// IsStagedFile reports whether p is a file strictly contained inside StagingPath.
+func (m *Manager) IsStagedFile(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	clean := filepath.Clean(p)
+	return strings.HasPrefix(clean, m.stagingPath+string(os.PathSeparator))
+}
+
+// VerifyTempFile checks that tempPath is strictly inside TempPath, is a regular
+// non-symlink file, and matches expectedSize.
+func (m *Manager) VerifyTempFile(tempPath string, expectedSize int64) (os.FileInfo, error) {
+	if !m.IsTempFile(tempPath) {
+		return nil, fmt.Errorf("path %q is outside staging temp directory", tempPath)
+	}
+	clean := filepath.Clean(tempPath)
+	if err := checkNoSymlinkChain(m.tempPath, clean); err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(clean)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s", ErrSymlinkDetected, clean)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("temp path %q is not a regular file", clean)
+	}
+	if expectedSize > 0 && fi.Size() != expectedSize {
+		return nil, fmt.Errorf("temp file size %d != expected %d", fi.Size(), expectedSize)
+	}
+	return fi, nil
+}
+
+// RemoveTempFile deletes a regular non-symlink file strictly inside TempPath.
+func (m *Manager) RemoveTempFile(tempPath string) error {
+	if !m.IsTempFile(tempPath) {
+		return fmt.Errorf("refusing to delete path outside temp directory: %q", tempPath)
+	}
+	clean := filepath.Clean(tempPath)
+	fi, err := os.Lstat(clean)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: refusing to delete symlink %s", ErrSymlinkDetected, clean)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to delete non-regular file %s", clean)
+	}
+	return os.Remove(clean)
+}
+
+// PublishTempFile atomically moves a verified temp file from TempPath into
+// StagingPath/<objectKey> so mergerfs exposes it to Immich.
+// If StagingPath/<objectKey> already exists with the exact same size (e.g. crash
+// recovery after rename), the duplicate temp file is removed idempotently.
+func (m *Manager) PublishTempFile(prefix, objectKey, tempPath string, expectedSize int64) (string, time.Time, error) {
+	if !m.IsTempFile(tempPath) {
+		return "", time.Time{}, fmt.Errorf("source path %q is outside staging temp directory", tempPath)
+	}
+	destPath, err := m.ResolvePath(prefix, objectKey)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	cleanTemp := filepath.Clean(tempPath)
 
 	// Safely create parent directories inside stagingPath, rejecting any symlink component.
 	destDir := filepath.Dir(destPath)
 	if err := ensureDirNoSymlink(m.stagingPath, destDir); err != nil {
-		return nil, err
+		return "", time.Time{}, err
 	}
 
-	// Re-check destination does not exist right before atomic rename.
-	if _, statErr := os.Lstat(destPath); statErr == nil {
-		return nil, ErrAlreadyExists
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return nil, fmt.Errorf("re-check staged destination: %w", statErr)
-	}
-
-	if err := os.Rename(tempPath, destPath); err != nil {
-		if errors.Is(err, syscall.EXDEV) {
-			return nil, fmt.Errorf("%w: %v", ErrCrossFilesystem, err)
+	if existingFI, statErr := os.Lstat(destPath); statErr == nil {
+		if existingFI.Mode()&os.ModeSymlink != 0 {
+			return "", time.Time{}, fmt.Errorf("%w: %s", ErrSymlinkDetected, destPath)
 		}
-		return nil, fmt.Errorf("atomic publish staged file: %w", err)
+		if existingFI.Mode().IsRegular() && (expectedSize <= 0 || existingFI.Size() == expectedSize) {
+			_ = m.RemoveTempFile(cleanTemp)
+			return destPath, existingFI.ModTime().UTC(), nil
+		}
+		return "", time.Time{}, ErrAlreadyExists
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", time.Time{}, fmt.Errorf("check staged destination: %w", statErr)
 	}
-	cleanupTmp = false
+
+	if _, err := m.VerifyTempFile(cleanTemp, expectedSize); err != nil {
+		return "", time.Time{}, err
+	}
+
+	if err := os.Rename(cleanTemp, destPath); err != nil {
+		if errors.Is(err, syscall.EXDEV) {
+			return "", time.Time{}, fmt.Errorf("%w: %v", ErrCrossFilesystem, err)
+		}
+		return "", time.Time{}, fmt.Errorf("atomic publish staged file: %w", err)
+	}
 
 	// Best-effort directory fsync so rename persists across abrupt power loss on Raspberry Pi.
 	if dirF, err := os.Open(destDir); err == nil {
@@ -363,17 +479,35 @@ func (m *Manager) StageStream(
 	} else {
 		modTime = m.now()
 	}
+	return destPath, modTime, nil
+}
 
-	return &StagedFile{
-		ObjectKey:    objectKey,
-		StagingPath:  destPath,
-		Size:         written,
-		SHA256Hex:    hex.EncodeToString(shaHash.Sum(nil)),
-		MD5Hex:       hex.EncodeToString(md5Hash.Sum(nil)),
-		ModTime:      modTime,
-		DetectedMIME: detectedMIME,
-		Duration:     m.now().Sub(start),
-	}, nil
+// StageStream streams bytes from r into a temp file outside the mergerfs-visible
+// staging root, computes SHA-256 and MD5 inline, validates exact size and media
+// magic bytes, checks storage capacity/free disk space, fsyncs, and atomically
+// renames the completed file into STAGING_PATH/<objectKey>.
+func (m *Manager) StageStream(
+	ctx context.Context,
+	prefix, objectKey string,
+	r io.Reader,
+	declaredSize int64,
+	declaredMIME string,
+	allowedMIMEs map[string]struct{},
+) (*StagedFile, error) {
+	start := m.now()
+	staged, err := m.StageToTemp(ctx, prefix, objectKey, r, declaredSize, declaredMIME, allowedMIMEs)
+	if err != nil {
+		return nil, err
+	}
+	destPath, modTime, pubErr := m.PublishTempFile(prefix, objectKey, staged.StagingPath, staged.Size)
+	if pubErr != nil {
+		_ = m.RemoveTempFile(staged.StagingPath)
+		return nil, pubErr
+	}
+	staged.StagingPath = destPath
+	staged.ModTime = modTime
+	staged.Duration = m.now().Sub(start)
+	return staged, nil
 }
 
 // VerifyStagedFile checks that a staged file exists, is a regular non-symlink file,
@@ -436,6 +570,13 @@ func (m *Manager) RemoveStagedFile(prefix, objectKey string) error {
 // CleanupOrphanedTempFiles removes stale temporary files in TempPath older than maxAge
 // that are not currently being written by active uploads.
 func (m *Manager) CleanupOrphanedTempFiles(maxAge time.Duration) (int, error) {
+	return m.CleanupOrphanedTempFilesWithProtected(maxAge, nil)
+}
+
+// CleanupOrphanedTempFilesWithProtected removes stale temporary files in TempPath older
+// than maxAge that are neither actively being written nor referenced in protectedPaths
+// (e.g. pending/retrying uploads waiting to be uploaded to R2).
+func (m *Manager) CleanupOrphanedTempFilesWithProtected(maxAge time.Duration, protectedPaths map[string]struct{}) (int, error) {
 	entries, err := os.ReadDir(m.tempPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -453,8 +594,11 @@ func (m *Manager) CleanupOrphanedTempFiles(maxAge time.Duration) (int, error) {
 		if !strings.HasPrefix(name, ".stage-") || !strings.HasSuffix(name, ".part") {
 			continue
 		}
-		full := filepath.Join(m.tempPath, name)
+		full := filepath.Clean(filepath.Join(m.tempPath, name))
 		if m.isTempActive(full) {
+			continue
+		}
+		if _, protected := protectedPaths[full]; protected {
 			continue
 		}
 		info, err := entry.Info()

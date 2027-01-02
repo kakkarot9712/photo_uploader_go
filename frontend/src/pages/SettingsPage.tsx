@@ -177,7 +177,7 @@ export function SettingsPage() {
               className={`h-3.5 w-3.5 ${scanMutation.isPending ? 'animate-spin' : ''}`}
               aria-hidden="true"
             />
-            Refresh gallery now
+            Scan Immich &amp; sync albums
           </Button>
           {effectiveImmichUrl && (
             <Button

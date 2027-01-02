@@ -3,8 +3,11 @@ package gallery
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -59,20 +62,21 @@ type StatusSnapshot struct {
 
 // Worker debounces, coalesces, persists, and retries gallery refresh requests.
 type Worker struct {
-	store           *store.Store
-	rclone          RcloneController
-	immich          ImmichController
-	logger          *slog.Logger
-	debounce        time.Duration
-	minScanCooldown time.Duration
-	maxScanWait     time.Duration
-	baseRetry       time.Duration
-	maxRetry        time.Duration
-	r2Prefix        string
-	albumSyncDelays []time.Duration
-	uploadsActiveFn func(ctx context.Context) (bool, error)
-	cacheWarmer     *CacheWarmer
-	now             func() time.Time
+	store            *store.Store
+	rclone           RcloneController
+	immich           ImmichController
+	logger           *slog.Logger
+	debounce         time.Duration
+	minScanCooldown  time.Duration
+	maxScanWait      time.Duration
+	baseRetry        time.Duration
+	maxRetry         time.Duration
+	r2Prefix         string
+	localStagingPath string
+	albumSyncDelays  []time.Duration
+	uploadsActiveFn  func(ctx context.Context) (bool, error)
+	cacheWarmer      *CacheWarmer
+	now              func() time.Time
 
 	mu                    sync.Mutex
 	state                 store.GallerySyncState
@@ -152,6 +156,14 @@ func (w *Worker) SetR2Prefix(prefix string) {
 		p += "/"
 	}
 	w.r2Prefix = p
+}
+
+// SetLocalStagingPath configures the local mergerfs staging directory scanned directly
+// during manual Immich syncs to replicate folder structures into Immich albums.
+func (w *Worker) SetLocalStagingPath(dir string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.localStagingPath = strings.TrimSpace(dir)
 }
 
 // SetAlbumSyncDelays overrides retry delays used while waiting for Immich to index newly scanned assets.
@@ -576,6 +588,41 @@ func (w *Worker) runOnce(ctx context.Context) {
 	}
 }
 
+func (w *Worker) collectLocalStagingKeys(ctx context.Context) ([]string, error) {
+	w.mu.Lock()
+	dir := w.localStagingPath
+	w.mu.Unlock()
+	if dir == "" {
+		return nil, nil
+	}
+	cleanRoot := filepath.Clean(dir)
+	var keys []string
+	err := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		rel, relErr := filepath.Rel(cleanRoot, p)
+		if relErr != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			return nil
+		}
+		keys = append(keys, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
 func (w *Worker) executeSync(ctx context.Context, reason string, paths []string) error {
 	syncStart := w.now()
 	w.logger.Info("gallery sync stage started",
@@ -584,78 +631,82 @@ func (w *Worker) executeSync(ctx context.Context, reason string, paths []string)
 		slog.Int("affected_paths", len(paths)),
 	)
 
-	// Never trigger an automatic Immich library scan or album sync while uploads are still in progress.
-	if reason != "manual" && w.areUploadsActive(ctx) {
-		return errUploadsInProgress
-	}
-
+	// R2 uploads stay isolated in the hidden temp directory until verified, so
+	// manual Immich syncs are completely decoupled from upload activity.
 	stageStart := w.now()
 	if err := w.rclone.CheckAvailable(ctx); err != nil {
-		w.logger.Warn("gallery sync stage failed",
-			slog.String("stage", "rclone_health_check"),
-			slog.String("reason", reason),
-			slog.Duration("duration", w.now().Sub(stageStart)),
-			slog.String("error", err.Error()),
-		)
-		return err
-	}
-	w.logger.Info("gallery sync stage passed",
-		slog.String("stage", "rclone_health_check"),
-		slog.String("reason", reason),
-		slog.Duration("duration", w.now().Sub(stageStart)),
-	)
-
-	// Refresh only the affected directories (non-recursively) instead of wiping
-	// the entire VFS directory cache with vfs/forget. Fall back to vfs/forget
-	// only for targeted refreshes (len(paths) > 0). Never wipe the entire VFS
-	// cache on a failed/timed-out full recursive refresh because that forces
-	// Immich to crawl the entire R2 bucket cold over HTTP.
-	stageStart = w.now()
-	if len(paths) == 0 && w.shouldSkipFullRefresh() {
-		w.logger.Info("gallery sync stage skipped: startup VFS cache warm is active or recently completed",
-			slog.String("stage", "rclone_vfs_refresh"),
-			slog.String("reason", reason),
-		)
-	} else if err := w.rclone.Refresh(ctx, paths); err != nil {
-		if len(paths) == 0 {
-			w.logger.Warn("gallery sync stage warning: full vfs/refresh failed; skipping vfs/forget to preserve warm cache and proceeding with scan",
-				slog.String("stage", "rclone_vfs_refresh"),
+		if reason == "manual" {
+			w.logger.Warn("gallery sync stage warning: rclone unavailable; proceeding with Immich scan against local mergerfs files",
+				slog.String("stage", "rclone_health_check"),
 				slog.String("reason", reason),
 				slog.Duration("duration", w.now().Sub(stageStart)),
 				slog.String("error", err.Error()),
 			)
 		} else {
-			w.logger.Warn("gallery sync stage failed: vfs/refresh failed; falling back to vfs/forget",
+			w.logger.Warn("gallery sync stage failed",
+				slog.String("stage", "rclone_health_check"),
+				slog.String("reason", reason),
+				slog.Duration("duration", w.now().Sub(stageStart)),
+				slog.String("error", err.Error()),
+			)
+			return err
+		}
+	} else {
+		w.logger.Info("gallery sync stage passed",
+			slog.String("stage", "rclone_health_check"),
+			slog.String("reason", reason),
+			slog.Duration("duration", w.now().Sub(stageStart)),
+		)
+
+		// Refresh only the affected directories (non-recursively) instead of wiping
+		// the entire VFS directory cache with vfs/forget.
+		stageStart = w.now()
+		if len(paths) == 0 && w.shouldSkipFullRefresh() {
+			w.logger.Info("gallery sync stage skipped: startup VFS cache warm is active or recently completed",
+				slog.String("stage", "rclone_vfs_refresh"),
+				slog.String("reason", reason),
+			)
+		} else if err := w.rclone.Refresh(ctx, paths); err != nil {
+			if len(paths) == 0 {
+				w.logger.Warn("gallery sync stage warning: full vfs/refresh failed; skipping vfs/forget to preserve warm cache and proceeding with scan",
+					slog.String("stage", "rclone_vfs_refresh"),
+					slog.String("reason", reason),
+					slog.Duration("duration", w.now().Sub(stageStart)),
+					slog.String("error", err.Error()),
+				)
+			} else {
+				w.logger.Warn("gallery sync stage failed: vfs/refresh failed; falling back to vfs/forget",
+					slog.String("stage", "rclone_vfs_refresh"),
+					slog.String("reason", reason),
+					slog.Int("affected_paths", len(paths)),
+					slog.Duration("duration", w.now().Sub(stageStart)),
+					slog.String("error", err.Error()),
+				)
+				forgetStart := w.now()
+				if forgetErr := w.rclone.Forget(ctx, paths); forgetErr != nil {
+					w.logger.Warn("gallery sync stage failed",
+						slog.String("stage", "rclone_vfs_forget"),
+						slog.String("reason", reason),
+						slog.Duration("duration", w.now().Sub(forgetStart)),
+						slog.String("error", forgetErr.Error()),
+					)
+					return err
+				}
+				w.logger.Info("gallery sync stage passed (fallback)",
+					slog.String("stage", "rclone_vfs_forget"),
+					slog.String("reason", reason),
+					slog.Int("affected_paths", len(paths)),
+					slog.Duration("duration", w.now().Sub(forgetStart)),
+				)
+			}
+		} else {
+			w.logger.Info("gallery sync stage passed",
 				slog.String("stage", "rclone_vfs_refresh"),
 				slog.String("reason", reason),
 				slog.Int("affected_paths", len(paths)),
 				slog.Duration("duration", w.now().Sub(stageStart)),
-				slog.String("error", err.Error()),
-			)
-			forgetStart := w.now()
-			if forgetErr := w.rclone.Forget(ctx, paths); forgetErr != nil {
-				w.logger.Warn("gallery sync stage failed",
-					slog.String("stage", "rclone_vfs_forget"),
-					slog.String("reason", reason),
-					slog.Duration("duration", w.now().Sub(forgetStart)),
-					slog.String("error", forgetErr.Error()),
-				)
-				return err
-			}
-			w.logger.Info("gallery sync stage passed (fallback)",
-				slog.String("stage", "rclone_vfs_forget"),
-				slog.String("reason", reason),
-				slog.Int("affected_paths", len(paths)),
-				slog.Duration("duration", w.now().Sub(forgetStart)),
 			)
 		}
-	} else {
-		w.logger.Info("gallery sync stage passed",
-			slog.String("stage", "rclone_vfs_refresh"),
-			slog.String("reason", reason),
-			slog.Int("affected_paths", len(paths)),
-			slog.Duration("duration", w.now().Sub(stageStart)),
-		)
 	}
 
 	// Best-effort mount visibility confirmation (only active when RCLONE_MOUNT_PATH is set).
@@ -745,11 +796,20 @@ func (w *Worker) executeSync(ctx context.Context, reason string, paths []string)
 		slog.Duration("total_duration", w.now().Sub(syncStart)),
 	)
 
-	// Best-effort non-fatal mirroring of R2 custom folders into Immich albums.
-	// Also resume any upload keys persisted in pending_album_sync even if a subsequent
-	// manual/delete trigger overwrote PendingReason.
+	// Mirror local mergerfs staging folders directly into Immich albums on manual sync.
 	var albumKeys []string
-	if reason != "delete" && reason != "manual" && len(paths) > 0 {
+	if reason == "manual" {
+		if localKeys, walkErr := w.collectLocalStagingKeys(ctx); walkErr != nil {
+			w.logger.Warn("immich album sync warning: failed to scan local staging directory",
+				slog.String("error", walkErr.Error()),
+			)
+		} else if len(localKeys) > 0 {
+			w.logger.Info("scanned local staging directory for Immich album sync",
+				slog.Int("file_count", len(localKeys)),
+			)
+			albumKeys = localKeys
+		}
+	} else if reason != "delete" && len(paths) > 0 {
 		albumKeys = paths
 	}
 	hasPersistedAlbums := false
@@ -893,15 +953,16 @@ func (w *Worker) runAlbumSyncLoop(ctx context.Context, syncer AlbumSyncer) {
 		scanStartedAt := w.albumScanStartedAt
 		w.albumMu.Unlock()
 
-		// Gate 1: Never run Immich album sync while uploads are still in progress or another scan is queued.
-		if w.areUploadsActive(ctx) || w.isScanPending() {
+		// Wait only if another scan request is currently queued/running; do not block
+		// album sync on R2 uploads happening inside the hidden temp directory.
+		if w.isScanPending() {
 			w.albumMu.Lock()
 			firstWait := !w.albumWaitingOnUpload
 			w.albumWaitingOnUpload = true
 			w.albumNextAttemptAt = w.now().Add(pollInterval)
 			w.albumMu.Unlock()
 			if firstWait {
-				w.logger.Info("immich album sync deferred until uploads and scan complete",
+				w.logger.Info("immich album sync waiting for queued scan",
 					slog.Duration("poll_interval", pollInterval),
 				)
 			}

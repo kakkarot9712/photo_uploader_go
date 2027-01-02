@@ -408,7 +408,7 @@ export function DashboardPage() {
               className={`h-3.5 w-3.5 ${scanGallery.isPending ? 'animate-spin' : ''}`}
               aria-hidden="true"
             />
-            Sync Immich now
+            Scan Immich &amp; sync albums
           </Button>
         </div>
       </Card>
@@ -434,17 +434,19 @@ export function DashboardPage() {
                   </span>
                 </p>
                 <p>
-                  Pending: <span className="font-medium">{stagingQuery.data.staging.pendingFiles}</span>
-                  {' • '}Processing in Immich:{' '}
-                  <span className="font-medium">{stagingQuery.data.staging.processingFiles}</span>
-                  {' • '}Cleanup pending:{' '}
+                  Uploading to R2:{' '}
+                  <span className="font-medium">{stagingQuery.data.staging.pendingFiles}</span>
+                  {' • '}Ready to flush:{' '}
                   <span className="font-medium">{stagingQuery.data.staging.cleanupPendingFiles}</span>
-                  {(stagingQuery.data.staging.retainedFiles ?? 0) > 0 && (
+                  {(stagingQuery.data.staging.tempFiles ?? 0) > 0 && (
                     <>
-                      {' • '}Retained:{' '}
-                      <span className="font-medium">{stagingQuery.data.staging.retainedFiles}</span>
+                      {' • '}Temp:{' '}
+                      <span className="font-medium">{stagingQuery.data.staging.tempFiles}</span>
                     </>
                   )}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Files move into local staging only after R2 verification and stay here until you flush manually.
                 </p>
                 {stagingQuery.data.staging.unhealthyReason && (
                   <p className="text-amber-600 dark:text-amber-400">
@@ -470,7 +472,7 @@ export function DashboardPage() {
         destructive={false}
         busy={flushStaging.isPending}
         title="Flush local staging?"
-        description="Removes inactive temp files and local staged copies that pass live R2 verification. Photos not yet verified in R2 stay safely on disk. If Immich is still generating thumbnails for a flushed file, it will read from R2 instead."
+        description="Removes orphaned inactive temp files (protecting pending R2 uploads) and deletes local staged copies that pass live R2 verification. Files not yet verified in R2 stay safely on disk."
         confirmLabel="Flush verified files"
         onCancel={() => {
           if (!flushStaging.isPending) setConfirmFlushStaging(false);

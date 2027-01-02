@@ -201,7 +201,7 @@ func TestUploadBatchLifecycleAndIdempotency(t *testing.T) {
 	objStore.objects[key] = memObject{data: jpegBytes, contentType: "image/jpeg", etag: "etag1", modTime: time.Now().UTC()}
 	objStore.mu.Unlock()
 
-	// Simulate temporary Immich/gallery error — upload MUST still succeed!
+	// Uploads are completely decoupled from Immich: R2 verification succeeds with no gallery sync call.
 	gal.err = errors.New("immich offline")
 	comp, err := svc.CompleteBatch(ctx, batch.BatchID, nil)
 	if err != nil {
@@ -211,19 +211,22 @@ func TestUploadBatchLifecycleAndIdempotency(t *testing.T) {
 		t.Fatalf("unexpected completion state: %+v", comp)
 	}
 	if comp.GallerySyncScheduled {
-		t.Fatalf("expected GallerySyncScheduled=false when scheduler errored")
+		t.Fatalf("expected GallerySyncScheduled=false (decoupled from Immich)")
 	}
-	if comp.GallerySyncError == "" {
-		t.Fatalf("expected GallerySyncError to be populated")
+	if comp.GallerySyncError != "" {
+		t.Fatalf("expected empty GallerySyncError, got %q", comp.GallerySyncError)
+	}
+	if gal.calls != 0 {
+		t.Fatalf("expected 0 automatic gallery sync calls, got %d", gal.calls)
 	}
 
-	// Duplicate completion call must be idempotent and NOT re-trigger gallery sync.
+	// Duplicate completion call must remain idempotent and never trigger gallery sync.
 	comp2, err := svc.CompleteBatch(ctx, batch.BatchID, nil)
 	if err != nil {
 		t.Fatalf("duplicate CompleteBatch failed: %v", err)
 	}
-	if comp2.Status != store.BatchStatusCompleted || gal.calls != 1 {
-		t.Fatalf("expected idempotent completion with 1 sync call, got status=%s calls=%d", comp2.Status, gal.calls)
+	if comp2.Status != store.BatchStatusCompleted || gal.calls != 0 {
+		t.Fatalf("expected idempotent completion with 0 sync calls, got status=%s calls=%d", comp2.Status, gal.calls)
 	}
 }
 

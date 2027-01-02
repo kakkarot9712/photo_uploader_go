@@ -717,7 +717,7 @@ func (s *Service) StageItemContent(
 		return nil, fmt.Errorf("mark item staging: %w", err)
 	}
 
-	staged, err := s.stagingMgr.StageStream(
+	staged, err := s.stagingMgr.StageToTemp(
 		ctx,
 		s.objectStore.Prefix(),
 		item.ObjectKey,
@@ -767,8 +767,8 @@ func (s *Service) StageItemContent(
 	item.ActualSize = &actual
 	item.ModTimeUnix = &modUnix
 	item.StagedAt = &now
-	item.LocalCleanupStatus = store.CleanupStatusStaged
-	item.ThumbnailStatus = store.ThumbnailStatusPending
+	item.LocalCleanupStatus = store.CleanupStatusPending
+	item.ThumbnailStatus = store.ThumbnailStatusUnknown
 	item.LastErrorDetail = ""
 	item.ErrorMsg = ""
 	item.NextAttemptAt = &now
@@ -980,27 +980,8 @@ func (s *Service) CompleteBatchWithOptions(ctx context.Context, batchID string, 
 
 	if len(newlyVerifiedKeys) > 0 {
 		s.InvalidateUsageCache()
-		if s.gallery != nil {
-			if deferGallerySync {
-				if queuer, ok := s.gallery.(GalleryAlbumQueuer); ok {
-					if err := queuer.QueueAlbumKeys(ctx, newlyVerifiedKeys); err != nil {
-						s.logger.Warn("failed to queue deferred album sync keys",
-							slog.String("batch_id", batch.ID),
-							slog.String("error", err.Error()),
-						)
-					}
-				}
-			} else if err := s.gallery.RequestSync(ctx, "upload", newlyVerifiedKeys); err != nil {
-				resp.GallerySyncError = "failed to schedule gallery refresh"
-				s.logger.Error("failed to schedule gallery sync after upload",
-					slog.String("batch_id", batch.ID),
-					slog.String("error", err.Error()),
-				)
-			} else {
-				resp.GallerySyncScheduled = true
-			}
-		}
 	}
+	_ = deferGallerySync
 
 	s.logger.Info("processed upload batch completion",
 		slog.String("batch_id", batch.ID),
@@ -1410,7 +1391,10 @@ func deriveLocalStagingStatus(item store.UploadItem) string {
 		}
 		return "failed"
 	case store.LifecycleCompleted:
-		return "cleaned"
+		if item.CleanedUpAt != nil || item.LocalCleanupStatus == store.CleanupStatusCompleted {
+			return "cleaned"
+		}
+		return "staged"
 	default:
 		if item.CleanedUpAt != nil {
 			return "cleaned"
@@ -1455,7 +1439,7 @@ func deriveR2UploadStatus(item store.UploadItem) string {
 func deriveImmichSyncStatus(item store.UploadItem) string {
 	if item.UploadMode != store.UploadModeLocal {
 		if item.Status == store.ItemStatusCompleted {
-			return "scan_requested"
+			return "manual"
 		}
 		return "pending"
 	}
@@ -1466,8 +1450,13 @@ func deriveImmichSyncStatus(item store.UploadItem) string {
 		return "scan_queued"
 	case store.LifecycleImmichProcessing:
 		return "processing"
-	case store.LifecycleImmichProcessingCompleted, store.LifecycleLocalCleanupPending, store.LifecycleCompleted:
+	case store.LifecycleImmichProcessingCompleted, store.LifecycleLocalCleanupPending:
 		return "completed"
+	case store.LifecycleCompleted:
+		if item.ImmichProcessedAt != nil {
+			return "completed"
+		}
+		return "manual"
 	case store.LifecycleFailed:
 		return "failed"
 	default:
