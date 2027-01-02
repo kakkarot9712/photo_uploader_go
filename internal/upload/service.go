@@ -569,12 +569,34 @@ func (s *Service) CreateBatchWithMode(ctx context.Context, files []CreateFileReq
 	existingKeys := make([]string, len(normalized))
 	var uploadTotal int64
 
+	// 1. Preload existing R2 keys in one paginated ListPrefix call per unique target folder
+	// (instead of N sequential WAN HeadObject calls that can exceed request timeouts on large batches).
+	// Also matches legacy UUID-prefixed objects already in the same folder.
+	targetRelFolders := make(map[string]struct{}, len(normalized))
 	for i, f := range normalized {
 		objectKey, err := storage.GenerateObjectKeyInFolder(s.objectStore.Prefix(), f.Folder, f.Filename, f.ContentType, now)
 		if err != nil {
 			return nil, fmt.Errorf("generate object key: %w", err)
 		}
 		resolvedKeys[i] = objectKey
+		rel := strings.TrimPrefix(objectKey, s.objectStore.Prefix())
+		relDir := ""
+		if idx := strings.LastIndexByte(rel, '/'); idx >= 0 {
+			relDir = rel[:idx+1]
+		}
+		targetRelFolders[relDir] = struct{}{}
+	}
+
+	r2Existing := s.listExistingKeysForFolders(ctx, targetRelFolders)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	for i, f := range normalized {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		objectKey := resolvedKeys[i]
 
 		if _, dup := seenBatchKeys[objectKey]; dup {
 			skipReasons[i] = "duplicate_in_batch"
@@ -583,16 +605,27 @@ func (s *Service) CreateBatchWithMode(ctx context.Context, files []CreateFileReq
 		}
 		seenBatchKeys[objectKey] = struct{}{}
 
-		// 1. Check live R2 for the deterministic object key.
-		if _, headErr := s.objectStore.HeadObject(ctx, objectKey); headErr == nil {
-			skipReasons[i] = "already_exists"
-			existingKeys[i] = objectKey
-			continue
-		} else if !errors.Is(headErr, storage.ErrNotFound) {
-			s.logger.Warn("duplicate check HeadObject failed; falling back to SQLite",
-				slog.String("object_key", objectKey),
-				slog.String("error", headErr.Error()),
-			)
+		// Check preloaded R2 listing (both exact deterministic key and legacy UUID-prefixed key).
+		if r2Existing != nil {
+			if matchedKey, found := r2Existing[objectKey]; found {
+				skipReasons[i] = "already_exists"
+				existingKeys[i] = matchedKey
+				continue
+			}
+		} else {
+			// Fallback for stores without PrefixLister (e.g. simple mocks) or if ListPrefix failed.
+			if _, headErr := s.objectStore.HeadObject(ctx, objectKey); headErr == nil {
+				skipReasons[i] = "already_exists"
+				existingKeys[i] = objectKey
+				continue
+			} else if ctx.Err() != nil {
+				return nil, ctx.Err()
+			} else if !errors.Is(headErr, storage.ErrNotFound) {
+				s.logger.Warn("duplicate check HeadObject failed; falling back to SQLite",
+					slog.String("object_key", objectKey),
+					slog.String("error", headErr.Error()),
+				)
+			}
 		}
 
 		// 2. Check SQLite for in-flight uploads or legacy UUID-prefixed completed copies in the same folder.
@@ -615,13 +648,23 @@ func (s *Service) CreateBatchWithMode(ctx context.Context, files []CreateFileReq
 					continue
 				}
 				if dup.Status == store.ItemStatusCompleted && dup.ObjectKey != objectKey {
-					if _, headErr := s.objectStore.HeadObject(ctx, dup.ObjectKey); headErr == nil {
+					if r2Existing != nil {
+						if _, found := r2Existing[dup.ObjectKey]; found {
+							skipReasons[i] = "already_exists"
+							existingKeys[i] = dup.ObjectKey
+							break
+						}
+					} else if _, headErr := s.objectStore.HeadObject(ctx, dup.ObjectKey); headErr == nil {
 						skipReasons[i] = "already_exists"
 						existingKeys[i] = dup.ObjectKey
 						break
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
 					}
 				}
 			}
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
 		} else {
 			s.logger.Warn("duplicate check SQLite lookup failed",
 				slog.String("object_key", objectKey),
@@ -1602,4 +1645,70 @@ func sameMediaFamily(a, b string) bool {
 	famA, _, okA := strings.Cut(a, "/")
 	famB, _, okB := strings.Cut(b, "/")
 	return okA && okB && famA != "" && famA == famB
+}
+
+// listExistingKeysForFolders loads existing R2 object keys for each unique target
+// folder using paginated delimiter-scoped ListPrefix calls (1 API call per 1,000
+// objects instead of 1 WAN HeadObject per file). Returns nil if the store does not
+// implement PrefixLister or if listing failed (callers then fall back to HeadObject).
+func (s *Service) listExistingKeysForFolders(ctx context.Context, relFolders map[string]struct{}) map[string]string {
+	lister, ok := s.objectStore.(storage.PrefixLister)
+	if !ok || len(relFolders) == 0 {
+		return nil
+	}
+	const maxPagesPerFolder = 20
+	existing := make(map[string]string)
+	for relDir := range relFolders {
+		cursor := ""
+		for pageNum := 0; pageNum < maxPagesPerFolder; pageNum++ {
+			if ctx.Err() != nil {
+				return nil
+			}
+			page, err := lister.ListPrefix(ctx, relDir, cursor, 1000, true)
+			if err != nil {
+				if ctx.Err() == nil {
+					s.logger.Warn("duplicate check ListPrefix failed; falling back to HeadObject",
+						slog.String("folder", relDir),
+						slog.String("error", err.Error()),
+					)
+				}
+				return nil
+			}
+			for _, obj := range page.Objects {
+				existing[obj.Key] = obj.Key
+				if idx := strings.LastIndexByte(obj.Key, '/'); idx >= 0 {
+					dirPrefix := obj.Key[:idx+1]
+					base := obj.Key[idx+1:]
+					if origName, hasUUID := stripLeadingUUIDPrefix(base); hasUUID {
+						canonical := dirPrefix + origName
+						if _, exists := existing[canonical]; !exists {
+							existing[canonical] = obj.Key
+						}
+					}
+				} else if origName, hasUUID := stripLeadingUUIDPrefix(obj.Key); hasUUID {
+					if _, exists := existing[origName]; !exists {
+						existing[origName] = obj.Key
+					}
+				}
+			}
+			if !page.IsTruncated || page.NextContinuationToken == "" {
+				break
+			}
+			cursor = page.NextContinuationToken
+		}
+	}
+	return existing
+}
+
+// stripLeadingUUIDPrefix detects legacy "<uuid>-<filename>" object names and returns
+// the stripped "<filename>" so duplicate checks also match pre-existing R2 objects.
+func stripLeadingUUIDPrefix(name string) (string, bool) {
+	if len(name) <= 37 || name[36] != '-' {
+		return "", false
+	}
+	prefix := name[:36]
+	if _, err := uuid.Parse(prefix); err != nil {
+		return "", false
+	}
+	return name[37:], true
 }
