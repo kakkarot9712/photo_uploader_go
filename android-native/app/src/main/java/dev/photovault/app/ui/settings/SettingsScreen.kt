@@ -1,5 +1,11 @@
 package dev.photovault.app.ui.settings
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -57,6 +63,7 @@ import dev.photovault.app.AppContainer
 import dev.photovault.app.BuildConfig
 import dev.photovault.app.core.model.ThemeMode
 import dev.photovault.app.core.model.UploadPolicy
+import dev.photovault.app.debug.ImmichDebugMonitorService
 import dev.photovault.app.ui.theme.supportsDynamicColor
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -77,6 +84,21 @@ fun SettingsScreen(
     var immichUrl by remember(settings.immichUrlOverride) { mutableStateOf(settings.immichUrlOverride) }
     var concurrencySlider by remember(settings.uploadConcurrency) {
         mutableFloatStateOf(settings.uploadConcurrency.toFloat())
+    }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            scope.launch {
+                container.preferences.setDebugModeEnabled(true)
+                ImmichDebugMonitorService.start(context)
+                snackbarHostState.showSnackbar("Debug mode enabled.")
+            }
+        } else {
+            scope.launch {
+                snackbarHostState.showSnackbar("Notification permission is required for debug alerts.")
+            }
+        }
     }
 
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
@@ -252,6 +274,57 @@ fun SettingsScreen(
                 }
             }
 
+            // Debug Mode
+            item {
+                SettingsCard(title = "Debug Mode") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Immich event notifications",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "Notify on each library scan and thumbnail generation start/completion.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.debugModeEnabled,
+                            onCheckedChange = { enabled ->
+                                if (enabled) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.POST_NOTIFICATIONS,
+                                        ) != PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        return@Switch
+                                    }
+                                    scope.launch {
+                                        container.preferences.setDebugModeEnabled(true)
+                                        ImmichDebugMonitorService.start(context)
+                                        snackbarHostState.showSnackbar("Debug mode enabled.")
+                                    }
+                                } else {
+                                    scope.launch {
+                                        container.preferences.setDebugModeEnabled(false)
+                                        ImmichDebugMonitorService.stop(context)
+                                        snackbarHostState.showSnackbar("Debug mode disabled.")
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+
             // Cache & About
             item {
                 SettingsCard(title = "Storage & About") {
@@ -282,6 +355,7 @@ fun SettingsScreen(
                 Button(
                     onClick = {
                         scope.launch {
+                            ImmichDebugMonitorService.stop(context)
                             container.uploadScheduler.cancelAll()
                             container.metaRepository.clear()
                             container.storageRepository.clear()

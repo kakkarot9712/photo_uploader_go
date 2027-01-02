@@ -14,6 +14,7 @@ import dev.photovault.app.core.model.DownloadPhotoResponse
 import dev.photovault.app.core.model.FlushMemoryRequest
 import dev.photovault.app.core.model.GalleryScanResponse
 import dev.photovault.app.core.model.GalleryStatusSnapshot
+import dev.photovault.app.core.model.ImmichQueuesSnapshot
 import dev.photovault.app.core.model.HealthResponse
 import dev.photovault.app.core.model.ListPhotosResponse
 import dev.photovault.app.core.model.LoginRequest
@@ -331,6 +332,9 @@ class PhotoVaultApiClient(
 
     suspend fun getGalleryStatus(): GalleryStatusSnapshot =
         request("GET", "/api/v1/gallery/status", GalleryStatusSnapshot.serializer())
+
+    suspend fun getImmichQueues(): ImmichQueuesSnapshot =
+        request("GET", "/api/v1/gallery/queues", ImmichQueuesSnapshot.serializer())
 
     suspend fun triggerGalleryScan(): GalleryScanResponse =
         request("POST", "/api/v1/gallery/scan", GalleryScanResponse.serializer())

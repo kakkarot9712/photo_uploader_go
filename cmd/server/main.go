@@ -277,6 +277,7 @@ func runServer() error {
 	authHandler := handler.NewAuthHandler(authSvc, loginLimiter, cfg.TrustProxyHeaders, logger)
 	galleryHandler := handler.NewGalleryHandler(syncWorker, logger)
 	galleryHandler.SetCacheWarmer(cacheWarmer)
+	galleryHandler.SetQueuesProvider(immichClient)
 	dashboardWS := handler.NewDashboardWSHandler(authSvc, uploadSvc, syncWorker, cacheWarmer, cfg.CORSAllowedOrigins, logger)
 	uploadSvc.SetOnUsageRefreshed(dashboardWS.BroadcastUpdate)
 	cacheWarmer.SetOnStatusChange(dashboardWS.BroadcastUpdate)

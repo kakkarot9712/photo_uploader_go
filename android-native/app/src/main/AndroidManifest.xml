@@ -48,5 +48,11 @@
             android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync"
             tools:node="merge" />
+
+        <!-- Optional foreground monitor enabled only when Debug Mode toggle is ON -->
+        <service
+            android:name=".debug.ImmichDebugMonitorService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

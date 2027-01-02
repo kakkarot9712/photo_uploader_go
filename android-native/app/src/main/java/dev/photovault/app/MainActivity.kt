@@ -19,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import dev.photovault.app.data.AuthState
+import dev.photovault.app.debug.ImmichDebugMonitorService
 import dev.photovault.app.ui.login.LoginScreen
 import dev.photovault.app.ui.navigation.AuthenticatedAppScaffold
 import dev.photovault.app.ui.theme.PhotoVaultTheme
@@ -55,6 +56,14 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(Unit) {
                 container.authRepository.bootstrap()
+            }
+
+            LaunchedEffect(authState, settings.debugModeEnabled) {
+                if (authState is AuthState.Authenticated && settings.debugModeEnabled) {
+                    ImmichDebugMonitorService.start(this@MainActivity)
+                } else {
+                    ImmichDebugMonitorService.stop(this@MainActivity)
+                }
             }
 
             PhotoVaultTheme(

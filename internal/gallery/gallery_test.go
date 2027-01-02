@@ -1929,3 +1929,49 @@ func TestWorkerManualScanScansLocalStagingFoldersIntoAlbumsEvenWhenRcloneDown(t 
 		t.Fatalf("expected YYYY/MM date folder to be skipped from album creation")
 	}
 }
+
+func TestImmichClientGetQueueStatusesModernAndLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Modern GET /api/queues
+	modernSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"name":"library","statistics":{"active":1,"waiting":2,"delayed":0}},
+			{"name":"thumbnailGeneration","statistics":{"active":3,"waiting":14,"delayed":1}}
+		]`))
+	}))
+	defer modernSrv.Close()
+
+	modern := NewImmichClient(ImmichConfig{BaseURL: modernSrv.URL, APIKey: "k", LibraryID: "lib"})
+	snap, err := modern.GetQueueStatuses(ctx)
+	if err != nil {
+		t.Fatalf("GetQueueStatuses modern failed: %v", err)
+	}
+	if !snap.Supported || snap.Library.Active != 1 || snap.Library.Waiting != 2 || snap.ThumbnailGeneration.Active != 3 || snap.ThumbnailGeneration.Waiting != 14 {
+		t.Fatalf("unexpected modern queue snapshot: %+v", snap)
+	}
+
+	// 2. Fallback to legacy GET /api/jobs when /api/queues returns 404
+	legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/queues" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"library":{"jobCounts":{"active":0,"waiting":5,"delayed":0}},
+			"thumbnailGeneration":{"jobCounts":{"active":2,"waiting":9,"delayed":0}}
+		}`))
+	}))
+	defer legacySrv.Close()
+
+	legacy := NewImmichClient(ImmichConfig{BaseURL: legacySrv.URL, APIKey: "k", LibraryID: "lib"})
+	lsnap, err := legacy.GetQueueStatuses(ctx)
+	if err != nil {
+		t.Fatalf("GetQueueStatuses legacy failed: %v", err)
+	}
+	if !lsnap.Supported || lsnap.Library.Waiting != 5 || lsnap.ThumbnailGeneration.Active != 2 || lsnap.ThumbnailGeneration.Waiting != 9 {
+		t.Fatalf("unexpected legacy queue snapshot: %+v", lsnap)
+	}
+}

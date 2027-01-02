@@ -325,6 +325,23 @@ data class GalleryStatusSnapshot(
 )
 
 @Serializable
+data class QueueCounts(
+    val active: Int = 0,
+    val waiting: Int = 0,
+    val delayed: Int = 0,
+) {
+    val total: Int get() = active + waiting
+}
+
+@Serializable
+data class ImmichQueuesSnapshot(
+    val supported: Boolean = false,
+    val library: QueueCounts = QueueCounts(),
+    val thumbnailGeneration: QueueCounts = QueueCounts(),
+    val checkedAt: String = "",
+)
+
+@Serializable
 data class GalleryScanResponse(
     val queued: Boolean = false,
     val status: GalleryStatusSnapshot = GalleryStatusSnapshot(),

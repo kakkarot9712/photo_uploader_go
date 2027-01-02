@@ -47,6 +47,7 @@ data class AppSettings(
     val dynamicColor: Boolean = true,
     val defaultUploadFolder: String = "",
     val lastGalleryAlbumId: String = "",
+    val debugModeEnabled: Boolean = false,
 )
 
 @Serializable
@@ -75,6 +76,7 @@ class SessionPreferences(private val context: Context) {
         val DEFAULT_UPLOAD_FOLDER = stringPreferencesKey("default_upload_folder")
         val LAST_GALLERY_ALBUM_ID = stringPreferencesKey("last_gallery_album_id")
         val FOLDER_CACHE_JSON = stringPreferencesKey("folder_cache_json")
+        val DEBUG_MODE_ENABLED = booleanPreferencesKey("debug_mode_enabled")
     }
 
     private val json = Json {
@@ -235,6 +237,13 @@ class SessionPreferences(private val context: Context) {
         )
     }
 
+    suspend fun setDebugModeEnabled(enabled: Boolean) {
+        updateSettings(
+            optimisticUpdate = { it.copy(debugModeEnabled = enabled) },
+            persist = { prefs -> prefs[Keys.DEBUG_MODE_ENABLED] = enabled },
+        )
+    }
+
     suspend fun setFolderCache(state: FolderCacheState) {
         _folderCache.value = state
         val encoded = json.encodeToString(FolderCacheState.serializer(), state)
@@ -286,6 +295,7 @@ class SessionPreferences(private val context: Context) {
             dynamicColor = prefs[Keys.DYNAMIC_COLOR] ?: true,
             defaultUploadFolder = prefs[Keys.DEFAULT_UPLOAD_FOLDER].orEmpty(),
             lastGalleryAlbumId = prefs[Keys.LAST_GALLERY_ALBUM_ID].orEmpty(),
+            debugModeEnabled = prefs[Keys.DEBUG_MODE_ENABLED] ?: false,
         )
     }
 }

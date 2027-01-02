@@ -116,6 +116,132 @@ func (c *ImmichClient) ScanLibrary(ctx context.Context) error {
 	return nil
 }
 
+// QueueCounts holds BullMQ-style job counts reported by Immich's queues API.
+type QueueCounts struct {
+	Active  int `json:"active"`
+	Waiting int `json:"waiting"`
+	Delayed int `json:"delayed"`
+}
+
+// Total returns active + waiting jobs currently in the queue.
+func (q QueueCounts) Total() int {
+	return q.Active + q.Waiting
+}
+
+// ImmichQueuesSnapshot reports live queue counts for library scans and thumbnail generation.
+type ImmichQueuesSnapshot struct {
+	Supported           bool        `json:"supported"`
+	Library             QueueCounts `json:"library"`
+	ThumbnailGeneration QueueCounts `json:"thumbnailGeneration"`
+	CheckedAt           time.Time   `json:"checkedAt"`
+}
+
+// GetQueueStatuses fetches live library and thumbnailGeneration queue counts from
+// GET /api/queues (falling back to legacy GET /api/jobs when needed).
+func (c *ImmichClient) GetQueueStatuses(ctx context.Context) (*ImmichQueuesSnapshot, error) {
+	snap, err := c.fetchQueuesModern(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if snap.Supported {
+		return snap, nil
+	}
+	return c.fetchQueuesLegacy(ctx)
+}
+
+func (c *ImmichClient) fetchQueuesModern(ctx context.Context) (*ImmichQueuesSnapshot, error) {
+	snap := &ImmichQueuesSnapshot{CheckedAt: time.Now().UTC()}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/queues", nil)
+	if err != nil {
+		return nil, err
+	}
+	c.setAuthHeaders(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("immich queues request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed {
+		return snap, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("immich queues returned status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return nil, err
+	}
+
+	var queues []struct {
+		Name       string      `json:"name"`
+		Statistics QueueCounts `json:"statistics"`
+	}
+	if err := json.Unmarshal(body, &queues); err != nil {
+		return snap, nil
+	}
+	found := false
+	for _, q := range queues {
+		switch q.Name {
+		case "library":
+			snap.Library = q.Statistics
+			found = true
+		case "thumbnailGeneration":
+			snap.ThumbnailGeneration = q.Statistics
+			found = true
+		}
+	}
+	snap.Supported = found
+	return snap, nil
+}
+
+func (c *ImmichClient) fetchQueuesLegacy(ctx context.Context) (*ImmichQueuesSnapshot, error) {
+	snap := &ImmichQueuesSnapshot{CheckedAt: time.Now().UTC()}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/jobs", nil)
+	if err != nil {
+		return nil, err
+	}
+	c.setAuthHeaders(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("immich jobs request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusMethodNotAllowed {
+		return snap, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("immich jobs returned status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return nil, err
+	}
+
+	var queues map[string]struct {
+		JobCounts QueueCounts `json:"jobCounts"`
+	}
+	if err := json.Unmarshal(body, &queues); err != nil {
+		return snap, nil
+	}
+	found := false
+	if lib, ok := queues["library"]; ok {
+		snap.Library = lib.JobCounts
+		found = true
+	}
+	if thumb, ok := queues["thumbnailGeneration"]; ok {
+		snap.ThumbnailGeneration = thumb.JobCounts
+		found = true
+	}
+	snap.Supported = found
+	return snap, nil
+}
+
 // IsLibraryScanRunning performs a best-effort check via GET /api/queues (current Immich API)
 // with fallback to legacy GET /api/jobs to determine whether the Immich library queue
 // currently has active or waiting jobs.
