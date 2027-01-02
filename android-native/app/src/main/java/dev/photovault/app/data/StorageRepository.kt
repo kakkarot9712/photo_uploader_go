@@ -3,6 +3,7 @@ package dev.photovault.app.data
 import dev.photovault.app.core.model.MemoryFlushResponse
 import dev.photovault.app.core.model.StagingFlushResponse
 import dev.photovault.app.core.model.StagingStatusResponse
+import dev.photovault.app.core.model.StagingVerifyResponse
 import dev.photovault.app.core.model.UsageReport
 import dev.photovault.app.core.network.PhotoVaultApiClient
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +38,14 @@ class StorageRepository(
 
     suspend fun flushStaging(): Result<StagingFlushResponse> = runCatching {
         apiClient.flushStaging().also { resp ->
+            if (resp.status != null) {
+                _staging.value = resp.status
+            }
+        }
+    }
+
+    suspend fun verifyStaging(): Result<StagingVerifyResponse> = runCatching {
+        apiClient.verifyStaging().also { resp ->
             if (resp.status != null) {
                 _staging.value = resp.status
             }

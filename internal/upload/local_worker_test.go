@@ -577,3 +577,84 @@ func TestLocalPipelineFlushSafeStagingRemovesOrphanOnDiskOnlyWhenVerifiedInR2(t 
 		t.Fatalf("expected local-only orphan retained safely: %v", err)
 	}
 }
+
+func TestLocalPipelineVerifyLocalStagingRequeuesAndDetectsOrphans(t *testing.T) {
+	ctx := context.Background()
+	st, svc, pipe, obj, mgr, _, _, _, _, _ := setupLocalEnv(t)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	pipe.SetClock(func() time.Time { return now })
+	svc.SetClock(func() time.Time { return now })
+
+	data := makeJPEG(1024)
+	batch, err := svc.CreateBatchWithMode(ctx, []CreateFileRequest{
+		{Filename: "already_in_r2.jpg", ContentType: "image/jpeg", Size: int64(len(data))},
+		{Filename: "needs_reupload.jpg", ContentType: "image/jpeg", Size: int64(len(data))},
+	}, store.UploadModeLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1 := batch.Files[0]
+	f2 := batch.Files[1]
+	if _, err := svc.StageItemContent(ctx, batch.BatchID, f1.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.StageItemContent(ctx, batch.BatchID, f2.UploadID, bytes.NewReader(data), "image/jpeg", int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate both items marked FAILED before re-verification; f1 actually exists in R2, f2 does not.
+	for _, f := range []PresignedFile{f1, f2} {
+		it, _ := st.GetUploadItem(ctx, f.UploadID)
+		it.LifecycleState = store.LifecycleFailed
+		it.Status = store.ItemStatusFailed
+		it.R2VerifiedAt = nil
+		it.NextAttemptAt = nil
+		_ = st.UpdateUploadItemLifecycle(ctx, *it)
+	}
+	obj.objects[f1.ObjectKey] = memObject{data: data, contentType: "image/jpeg", etag: `"etag1"`, modTime: now}
+
+	// Add two untracked files in StagingPath: one in R2, one local-only.
+	orphanInR2 := "orphan/synced.jpg"
+	orphanLocalOnly := "orphan/unsynced.jpg"
+	for _, k := range []string{orphanInR2, orphanLocalOnly} {
+		dst := filepath.Join(mgr.StagingPath(), filepath.FromSlash(k))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	obj.objects[orphanInR2] = memObject{data: data, contentType: "image/jpeg", etag: `"etag2"`, modTime: now}
+
+	res, err := pipe.VerifyLocalStaging(ctx)
+	if err != nil {
+		t.Fatalf("VerifyLocalStaging failed: %v", err)
+	}
+	if res.CheckedDBItems != 2 || res.VerifiedInR2 != 1 || res.RequeuedForR2 != 1 || res.OrphansInR2 != 1 || res.OrphansOnDisk != 1 || res.FailedChecks != 0 {
+		t.Fatalf("unexpected verify result: %+v", res)
+	}
+	// f1 must now be COMPLETED and published to StagingPath.
+	it1, _ := st.GetUploadItem(ctx, f1.UploadID)
+	if it1.LifecycleState != store.LifecycleCompleted || it1.R2VerifiedAt == nil {
+		t.Fatalf("expected f1 promoted to COMPLETED, got %s", it1.LifecycleState)
+	}
+	if _, _, err := mgr.VerifyStagedFile("", f1.ObjectKey, int64(len(data))); err != nil {
+		t.Fatalf("expected f1 published to StagingPath: %v", err)
+	}
+	// f2 must be re-queued to STAGED_LOCALLY so the worker uploads it.
+	it2, _ := st.GetUploadItem(ctx, f2.UploadID)
+	if it2.LifecycleState != store.LifecycleStagedLocally || it2.Status != store.ItemStatusPending {
+		t.Fatalf("expected f2 re-queued to STAGED_LOCALLY/pending, got %s/%s", it2.LifecycleState, it2.Status)
+	}
+	// RunOne tick now uploads & verifies f2 cleanly.
+	pipe.RunOnce(ctx)
+	it2, _ = st.GetUploadItem(ctx, f2.UploadID)
+	if it2.LifecycleState != store.LifecycleCompleted {
+		t.Fatalf("expected f2 COMPLETED after re-queued upload, got %s", it2.LifecycleState)
+	}
+	// Verification must never delete any local file.
+	if _, _, err := mgr.VerifyStagedFile("", orphanLocalOnly, int64(len(data))); err != nil {
+		t.Fatalf("expected local-only orphan preserved: %v", err)
+	}
+}

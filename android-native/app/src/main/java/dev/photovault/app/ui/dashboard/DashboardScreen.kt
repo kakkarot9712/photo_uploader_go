@@ -108,6 +108,7 @@ fun DashboardScreen(
     var flushingMemory by remember { mutableStateOf(false) }
     var confirmFlushStaging by remember { mutableStateOf(false) }
     var flushingStaging by remember { mutableStateOf(false) }
+    var verifyingStaging by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var wsConnected by remember { mutableStateOf(false) }
     var cacheWarmStatus by remember { mutableStateOf<CacheWarmStatus?>(null) }
@@ -776,16 +777,49 @@ fun DashboardScreen(
                                 )
                             }
                             Spacer(Modifier.height(12.dp))
-                            OutlinedButton(
-                                onClick = { confirmFlushStaging = true },
-                                enabled = !flushingStaging,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                if (flushingStaging) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                    Spacer(Modifier.width(6.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        verifyingStaging = true
+                                        scope.launch {
+                                            container.storageRepository.verifyStaging()
+                                                .onSuccess { res ->
+                                                    val msg = buildString {
+                                                        append("Verified ${res.verifiedInR2}")
+                                                        if (res.requeuedForR2 > 0) append(" • re-queued ${res.requeuedForR2} for R2")
+                                                        if (res.orphansInR2 > 0) append(" • ${res.orphansInR2} orphan in R2")
+                                                        if (res.orphansOnDisk > 0) append(" • ${res.orphansOnDisk} local-only")
+                                                        if (res.missingLocal > 0) append(" • ${res.missingLocal} missing")
+                                                        if (res.failedChecks > 0) append(" • ${res.failedChecks} failed")
+                                                    }
+                                                    snackbarHostState.showSnackbar(msg)
+                                                }
+                                                .onFailure { e ->
+                                                    snackbarHostState.showSnackbar(e.message ?: "Failed to verify local staging.")
+                                                }
+                                            verifyingStaging = false
+                                        }
+                                    },
+                                    enabled = !verifyingStaging && !flushingStaging,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    if (verifyingStaging) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(6.dp))
+                                    }
+                                    Text("Verify staging", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                Text("Flush verified staging files")
+                                OutlinedButton(
+                                    onClick = { confirmFlushStaging = true },
+                                    enabled = !flushingStaging && !verifyingStaging,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    if (flushingStaging) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                        Spacer(Modifier.width(6.dp))
+                                    }
+                                    Text("Flush staging", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
                     }

@@ -20,6 +20,7 @@ import type {
   SessionResponse,
   StagingFlushResponse,
   StagingStatusResponse,
+  StagingVerifyResponse,
   UsageReport,
 } from '../types/api';
 
@@ -123,6 +124,10 @@ export const api = {
     apiRequest<StagingStatusResponse>('/api/v1/storage/staging'),
   flushStaging: () =>
     apiRequest<StagingFlushResponse>('/api/v1/storage/staging/flush', {
+      method: 'POST',
+    }),
+  verifyStaging: () =>
+    apiRequest<StagingVerifyResponse>('/api/v1/storage/staging/verify', {
       method: 'POST',
     }),
   flushMemory: (clearRcloneCache = false) =>

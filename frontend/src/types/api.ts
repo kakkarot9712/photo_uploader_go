@@ -193,6 +193,18 @@ export interface StagingFlushResponse {
   status?: StagingStatusResponse;
 }
 
+export interface StagingVerifyResponse {
+  ok: boolean;
+  checkedDbItems: number;
+  verifiedInR2: number;
+  requeuedForR2: number;
+  orphansInR2: number;
+  orphansOnDisk: number;
+  missingLocal: number;
+  failedChecks: number;
+  status?: StagingStatusResponse;
+}
+
 export type BatchStatus = 'pending' | 'partial' | 'completed' | 'failed' | 'deleted';
 
 export interface BatchStatusView {

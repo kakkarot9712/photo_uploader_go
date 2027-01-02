@@ -155,6 +155,32 @@ export function DashboardPage() {
     },
   });
 
+  const verifyStaging = useMutation({
+    mutationFn: api.verifyStaging,
+    onSuccess: (data) => {
+      if (data.status) {
+        queryClient.setQueryData(['staging-status'], data.status);
+      } else {
+        void queryClient.invalidateQueries({ queryKey: ['staging-status'] });
+      }
+      const parts = [
+        `Verified ${data.verifiedInR2}`,
+      ];
+      if (data.requeuedForR2 > 0) parts.push(`re-queued ${data.requeuedForR2} for R2`);
+      if (data.orphansInR2 > 0) parts.push(`${data.orphansInR2} orphan in R2`);
+      if (data.orphansOnDisk > 0) parts.push(`${data.orphansOnDisk} local-only orphan`);
+      if (data.missingLocal > 0) parts.push(`${data.missingLocal} missing locally`);
+      if (data.failedChecks > 0) parts.push(`${data.failedChecks} failed`);
+      showToast(
+        parts.join(' • '),
+        data.failedChecks > 0 || data.orphansOnDisk > 0 || data.missingLocal > 0 ? 'warning' : 'success',
+      );
+    },
+    onError: (err) => {
+      showToast(err instanceof Error ? err.message : 'Failed to verify local staging.', 'error');
+    },
+  });
+
   const flushStaging = useMutation({
     mutationFn: api.flushStaging,
     onSuccess: (data) => {
@@ -455,14 +481,28 @@ export function DashboardPage() {
                 )}
               </div>
             </div>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={flushStaging.isPending}
-              onClick={() => setConfirmFlushStaging(true)}
-            >
-              Flush staging
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={verifyStaging.isPending || flushStaging.isPending}
+                onClick={() => verifyStaging.mutate()}
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${verifyStaging.isPending ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Verify staging
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={flushStaging.isPending || verifyStaging.isPending}
+                onClick={() => setConfirmFlushStaging(true)}
+              >
+                Flush staging
+              </Button>
+            </div>
           </div>
         </Card>
       )}

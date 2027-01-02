@@ -49,6 +49,25 @@ func (h *StorageHandler) FlushMemory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// VerifyStaging handles POST /api/v1/storage/staging/verify.
+func (h *StorageHandler) VerifyStaging(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(stagingFlushWriteDeadline))
+
+	resp, err := h.uploadSvc.VerifyStaging(r.Context())
+	if err != nil {
+		var valErr *upload.ValidationError
+		if errors.As(err, &valErr) {
+			writeError(w, http.StatusBadRequest, "staging_disabled", valErr.Message)
+			return
+		}
+		h.logger.Error("staging verification failed", slog.String("error", err.Error()))
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to verify local staging")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 // FlushStaging handles POST /api/v1/storage/staging/flush.
 func (h *StorageHandler) FlushStaging(w http.ResponseWriter, r *http.Request) {
 	// Extend per-request write deadline because live R2 HeadObject verification

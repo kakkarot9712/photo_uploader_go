@@ -300,6 +300,19 @@ data class StagingFlushResponse(
 )
 
 @Serializable
+data class StagingVerifyResponse(
+    val ok: Boolean = false,
+    val checkedDbItems: Int = 0,
+    val verifiedInR2: Int = 0,
+    val requeuedForR2: Int = 0,
+    val orphansInR2: Int = 0,
+    val orphansOnDisk: Int = 0,
+    val missingLocal: Int = 0,
+    val failedChecks: Int = 0,
+    val status: StagingStatusResponse? = null,
+)
+
+@Serializable
 data class GalleryStatusSnapshot(
     val pending: Boolean = false,
     val syncInProgress: Boolean = false,

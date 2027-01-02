@@ -24,6 +24,7 @@ import dev.photovault.app.core.model.RefreshBatchResponse
 import dev.photovault.app.core.model.SessionResponse
 import dev.photovault.app.core.model.StagingFlushResponse
 import dev.photovault.app.core.model.StagingStatusResponse
+import dev.photovault.app.core.model.StagingVerifyResponse
 import dev.photovault.app.core.model.UploadIdsRequest
 import dev.photovault.app.core.model.UploadPolicy
 import dev.photovault.app.core.model.UsageReport
@@ -306,6 +307,14 @@ class PhotoVaultApiClient(
             method = "POST",
             path = "/api/v1/storage/staging/flush",
             serializer = StagingFlushResponse.serializer(),
+            clientOverride = longActionHttpClient,
+        )
+
+    suspend fun verifyStaging(): StagingVerifyResponse =
+        request(
+            method = "POST",
+            path = "/api/v1/storage/staging/verify",
+            serializer = StagingVerifyResponse.serializer(),
             clientOverride = longActionHttpClient,
         )
 

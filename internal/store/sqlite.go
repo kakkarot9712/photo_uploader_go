@@ -786,6 +786,52 @@ func escapeLikePattern(s string) string {
 	return s
 }
 
+// ListLocalItemsForVerification returns all local-mode items eligible for manual
+// R2 re-verification (excludes in-progress client streams in RECEIVED/STAGING and
+// already deleted items).
+func (s *Store) ListLocalItemsForVerification(ctx context.Context, limit int) ([]UploadItem, error) {
+	if limit <= 0 {
+		limit = 5000
+	}
+	query := `
+SELECT ` + uploadItemSelectCols + `
+FROM upload_items
+WHERE upload_mode = ?
+  AND status != ?
+  AND (
+    lifecycle_state IN (?, ?, ?, ?)
+    OR (r2_verified_at IS NOT NULL AND local_cleanup_status IN (?, ?, ?))
+  )
+ORDER BY updated_at ASC, created_at ASC
+LIMIT ?`
+	rows, err := s.db.QueryContext(ctx, query,
+		UploadModeLocal,
+		ItemStatusDeleted,
+		LifecycleStagedLocally,
+		LifecycleUploadingToR2,
+		LifecycleUploadedToR2,
+		LifecycleFailed,
+		CleanupStatusStaged,
+		CleanupStatusPending,
+		CleanupStatusRetained,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []UploadItem
+	for rows.Next() {
+		item, err := scanUploadItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 // ListFlushableStagedItems returns local-mode items that are verified in R2 and
 // still have a local staged copy waiting for manual flush (including COMPLETED items).
 func (s *Store) ListFlushableStagedItems(ctx context.Context, limit int) ([]UploadItem, error) {

@@ -214,6 +214,211 @@ type StagingFlushResult struct {
 	FailedCount            int   `json:"failedCount"`
 }
 
+// StagingVerifyResult summarizes a manual re-verification pass of local-first staging files against R2.
+type StagingVerifyResult struct {
+	CheckedDBItems int `json:"checkedDbItems"`
+	VerifiedInR2   int `json:"verifiedInR2"`
+	RequeuedForR2  int `json:"requeuedForR2"`
+	OrphansInR2    int `json:"orphansInR2"`
+	OrphansOnDisk  int `json:"orphansOnDisk"`
+	MissingLocal   int `json:"missingLocal"`
+	FailedChecks   int `json:"failedChecks"`
+}
+
+// VerifyLocalStaging re-verifies all local-first DB items (including FAILED, pending,
+// and COMPLETED items still sitting on disk) plus any untracked files in StagingPath
+// against live Cloudflare R2.
+//
+//   - If an unverified item is already valid in R2, it is marked COMPLETED and published
+//     from TempPath -> StagingPath if needed.
+//   - If an item is missing or mismatched in R2 but its local file exists, it is
+//     re-queued (STAGED_LOCALLY, retry_count=0) and the upload worker is woken.
+//   - No files are ever deleted from local staging, temp storage, or R2.
+func (p *LocalPipeline) VerifyLocalStaging(ctx context.Context) (StagingVerifyResult, error) {
+	var res StagingVerifyResult
+	if p.stagingMgr == nil {
+		return res, errors.New("local staging is not enabled")
+	}
+
+	const (
+		verifyMaxConcurrency = 8
+		verifyTimeBudget     = 90 * time.Second
+	)
+	verifyCtx, cancel := context.WithTimeout(ctx, verifyTimeBudget)
+	defer cancel()
+
+	dbItems, err := p.store.ListLocalItemsForVerification(ctx, 5000)
+	if err != nil {
+		return res, fmt.Errorf("list local items for verification: %w", err)
+	}
+
+	seenKeys := make(map[string]struct{}, len(dbItems))
+	var (
+		resMu sync.Mutex
+		wg    sync.WaitGroup
+		sem   = make(chan struct{}, verifyMaxConcurrency)
+	)
+
+	for _, item := range dbItems {
+		seenKeys[item.ObjectKey] = struct{}{}
+		if verifyCtx.Err() != nil {
+			resMu.Lock()
+			res.FailedChecks++
+			resMu.Unlock()
+			continue
+		}
+		if !p.tryClaim(item.ID) {
+			continue
+		}
+
+		wg.Add(1)
+		go func(it store.UploadItem) {
+			defer wg.Done()
+			defer p.release(it.ID)
+
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-verifyCtx.Done():
+				resMu.Lock()
+				res.FailedChecks++
+				resMu.Unlock()
+				return
+			}
+
+			resMu.Lock()
+			res.CheckedDBItems++
+			resMu.Unlock()
+
+			info, headErr := p.objectStore.HeadObject(verifyCtx, it.ObjectKey)
+			if headErr == nil && p.verifyR2Metadata(it, info) == nil {
+				if it.R2VerifiedAt == nil || it.LifecycleState != store.LifecycleCompleted || p.stagingMgr.IsTempFile(it.LocalStagingPath) {
+					p.markR2VerifiedAndPublish(ctx, it, info, 0)
+				}
+				resMu.Lock()
+				res.VerifiedInR2++
+				resMu.Unlock()
+				return
+			}
+			if headErr != nil && !errors.Is(headErr, storage.ErrNotFound) {
+				p.logger.Warn("manual staging verify HeadObject failed",
+					slog.String("upload_id", it.ID),
+					slog.String("error", headErr.Error()),
+				)
+				resMu.Lock()
+				res.FailedChecks++
+				resMu.Unlock()
+				return
+			}
+
+			// Missing or metadata-mismatched in R2: check whether a local copy exists to re-queue.
+			if _, srcPath, srcErr := p.verifySourceFile(it); srcErr == nil {
+				now := p.now()
+				it.LifecycleState = store.LifecycleStagedLocally
+				it.Status = store.ItemStatusPending
+				it.LocalStagingPath = srcPath
+				it.R2VerifiedAt = nil
+				it.R2UploadedAt = nil
+				it.RetryCount = 0
+				it.ErrorMsg = ""
+				it.LastErrorDetail = ""
+				it.NextAttemptAt = &now
+				it.UpdatedAt = now
+				if p.stagingMgr.IsTempFile(srcPath) {
+					it.LocalCleanupStatus = store.CleanupStatusPending
+				} else {
+					it.LocalCleanupStatus = store.CleanupStatusStaged
+				}
+				if upErr := p.store.UpdateUploadItemLifecycle(ctx, it); upErr != nil {
+					p.logger.Warn("failed to requeue local item during verification",
+						slog.String("upload_id", it.ID),
+						slog.String("error", upErr.Error()),
+					)
+					resMu.Lock()
+					res.FailedChecks++
+					resMu.Unlock()
+					return
+				}
+				resMu.Lock()
+				res.RequeuedForR2++
+				resMu.Unlock()
+				return
+			}
+
+			resMu.Lock()
+			res.MissingLocal++
+			resMu.Unlock()
+		}(item)
+	}
+	wg.Wait()
+
+	// Inspect untracked files sitting on disk under StagingPath (no DB row).
+	if onDisk, listErr := p.stagingMgr.ListStagedFiles(verifyCtx); listErr == nil {
+		for _, key := range onDisk {
+			if _, already := seenKeys[key]; already {
+				continue
+			}
+			if verifyCtx.Err() != nil {
+				resMu.Lock()
+				res.FailedChecks++
+				resMu.Unlock()
+				continue
+			}
+			wg.Add(1)
+			go func(objectKey string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-verifyCtx.Done():
+					resMu.Lock()
+					res.FailedChecks++
+					resMu.Unlock()
+					return
+				}
+
+				info, headErr := p.objectStore.HeadObject(verifyCtx, objectKey)
+				if headErr == nil && info != nil && info.Size > 0 {
+					if _, _, statErr := p.stagingMgr.VerifyStagedFile(p.objectStore.Prefix(), objectKey, info.Size); statErr == nil {
+						resMu.Lock()
+						res.OrphansInR2++
+						resMu.Unlock()
+						return
+					}
+				}
+				if headErr != nil && !errors.Is(headErr, storage.ErrNotFound) {
+					resMu.Lock()
+					res.FailedChecks++
+					resMu.Unlock()
+					return
+				}
+				p.logger.Warn("untracked local-only staging file not verified in R2",
+					slog.String("object_key", objectKey),
+				)
+				resMu.Lock()
+				res.OrphansOnDisk++
+				resMu.Unlock()
+			}(key)
+		}
+		wg.Wait()
+	}
+
+	if res.RequeuedForR2 > 0 {
+		p.Wake()
+	}
+
+	p.logger.Info("completed manual local staging verification",
+		slog.Int("checked_db_items", res.CheckedDBItems),
+		slog.Int("verified_in_r2", res.VerifiedInR2),
+		slog.Int("requeued_for_r2", res.RequeuedForR2),
+		slog.Int("orphans_in_r2", res.OrphansInR2),
+		slog.Int("orphans_on_disk", res.OrphansOnDisk),
+		slog.Int("missing_local", res.MissingLocal),
+		slog.Int("failed_checks", res.FailedChecks),
+	)
+	return res, nil
+}
+
 // FlushSafeStaging removes truly orphaned inactive temp files (protecting any temp
 // file referenced by an unverified DB item) and deletes ONLY local staged copies
 // under StagingPath whose corresponding R2 object passes live HeadObject verification.

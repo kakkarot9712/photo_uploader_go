@@ -83,6 +83,19 @@ type StagingFlushResponse struct {
 	Status                 *StagingStatusResponse `json:"status,omitempty"`
 }
 
+// StagingVerifyResponse is returned by POST /api/v1/storage/staging/verify.
+type StagingVerifyResponse struct {
+	OK             bool                   `json:"ok"`
+	CheckedDBItems int                    `json:"checkedDbItems"`
+	VerifiedInR2   int                    `json:"verifiedInR2"`
+	RequeuedForR2  int                    `json:"requeuedForR2"`
+	OrphansInR2    int                    `json:"orphansInR2"`
+	OrphansOnDisk  int                    `json:"orphansOnDisk"`
+	MissingLocal   int                    `json:"missingLocal"`
+	FailedChecks   int                    `json:"failedChecks"`
+	Status         *StagingStatusResponse `json:"status,omitempty"`
+}
+
 // MemoryFlushResponse is returned by POST /api/v1/storage/memory/flush.
 type MemoryFlushResponse struct {
 	OK                 bool               `json:"ok"`
@@ -446,6 +459,31 @@ func (s *Service) FlushMemory(ctx context.Context, clearRcloneCache bool) Memory
 		slog.Bool("rclone_cache_cleared", resp.RcloneCacheCleared),
 	)
 	return resp
+}
+
+// VerifyStaging re-verifies all local-first staging files against live R2 and
+// re-queues any missing or mismatched items whose local copy still exists.
+func (s *Service) VerifyStaging(ctx context.Context) (*StagingVerifyResponse, error) {
+	if s.stagingMgr == nil || s.pipeline == nil {
+		return nil, &ValidationError{Message: "local staging is not enabled"}
+	}
+	res, err := s.pipeline.VerifyLocalStaging(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.InvalidateStagingCache()
+	status, _ := s.GetStagingStats(ctx)
+	return &StagingVerifyResponse{
+		OK:             res.FailedChecks == 0 && res.MissingLocal == 0 && res.OrphansOnDisk == 0,
+		CheckedDBItems: res.CheckedDBItems,
+		VerifiedInR2:   res.VerifiedInR2,
+		RequeuedForR2:  res.RequeuedForR2,
+		OrphansInR2:    res.OrphansInR2,
+		OrphansOnDisk:  res.OrphansOnDisk,
+		MissingLocal:   res.MissingLocal,
+		FailedChecks:   res.FailedChecks,
+		Status:         status,
+	}, nil
 }
 
 // FlushStaging removes inactive temp files and R2-verified local staged copies,
