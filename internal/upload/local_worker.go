@@ -527,6 +527,15 @@ func (p *LocalPipeline) stepUploadToR2(ctx context.Context, item store.UploadIte
 		return
 	}
 
+	// Idempotency guard: if the object is already in R2 with matching metadata, skip PutFile.
+	if existing, headErr := p.objectStore.HeadObject(ctx, item.ObjectKey); headErr == nil && p.verifyR2Metadata(item, existing) == nil {
+		p.logger.Info("r2 object already exists; skipping duplicate upload",
+			slog.String("upload_id", item.ID),
+		)
+		p.markR2VerifiedAndPublish(ctx, item, existing, 0)
+		return
+	}
+
 	_, srcPath, err := p.verifySourceFile(item)
 	if err != nil {
 		p.logger.Warn("local source file verification failed before R2 upload; retrying",

@@ -228,6 +228,25 @@ func TestUploadBatchLifecycleAndIdempotency(t *testing.T) {
 	if comp2.Status != store.BatchStatusCompleted || gal.calls != 0 {
 		t.Fatalf("expected idempotent completion with 0 sync calls, got status=%s calls=%d", comp2.Status, gal.calls)
 	}
+
+	// Re-uploading the same filename must be idempotently skipped (never uploaded twice).
+	dupBatch, err := svc.CreateBatch(ctx, []CreateFileRequest{
+		{Filename: "IMG_001.jpg", ContentType: "image/jpeg", Size: int64(len(jpegBytes))},
+		{Filename: "brand-new.jpg", ContentType: "image/jpeg", Size: int64(len(jpegBytes))},
+		{Filename: "brand-new.jpg", ContentType: "image/jpeg", Size: int64(len(jpegBytes))},
+	})
+	if err != nil {
+		t.Fatalf("CreateBatch with duplicates failed: %v", err)
+	}
+	if !dupBatch.Files[0].Skipped || dupBatch.Files[0].SkipReason != "already_exists" {
+		t.Fatalf("expected existing file skipped with already_exists, got %+v", dupBatch.Files[0])
+	}
+	if dupBatch.Files[1].Skipped {
+		t.Fatalf("expected first brand-new.jpg NOT skipped, got %+v", dupBatch.Files[1])
+	}
+	if !dupBatch.Files[2].Skipped || dupBatch.Files[2].SkipReason != "duplicate_in_batch" {
+		t.Fatalf("expected duplicate brand-new.jpg skipped with duplicate_in_batch, got %+v", dupBatch.Files[2])
+	}
 }
 
 func TestUploadRejectsSpoofedMagicBytesAndWrongSize(t *testing.T) {

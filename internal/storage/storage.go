@@ -13,8 +13,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-
-	"github.com/google/uuid"
 )
 
 // ErrNotFound indicates the requested object does not exist in storage.
@@ -279,15 +277,15 @@ func ValidateExtensionForMIME(filename, mimeType string) error {
 	return fmt.Errorf("%w: extension %q does not match content type %q", ErrInvalidFilename, ext, mimeType)
 }
 
-// GenerateObjectKey creates a collision-resistant object key scoped under prefix:
-// <prefix>YYYY/MM/<uuid>-<sanitized-filename>
+// GenerateObjectKey creates a deterministic, idempotent object key scoped under prefix:
+// <prefix>YYYY/MM/<sanitized-filename>
 func GenerateObjectKey(prefix, rawFilename, mimeType string, now time.Time) (string, error) {
 	return GenerateObjectKeyInFolder(prefix, "", rawFilename, mimeType, now)
 }
 
-// GenerateObjectKeyInFolder creates a collision-resistant object key scoped under prefix.
+// GenerateObjectKeyInFolder creates a deterministic, idempotent object key scoped under prefix.
 // When folder is non-empty, it is validated as a relative prefix and used instead of YYYY/MM/:
-// <prefix><folder>/<uuid>-<sanitized-filename>
+// <prefix><folder>/<sanitized-filename>
 func GenerateObjectKeyInFolder(prefix, folder, rawFilename, mimeType string, now time.Time) (string, error) {
 	normPrefix, err := NormalizePrefix(prefix)
 	if err != nil {
@@ -306,13 +304,12 @@ func GenerateObjectKeyInFolder(prefix, folder, rawFilename, mimeType string, now
 			sanitized += ext
 		}
 	}
-	id := uuid.NewString()
 	var key string
 	if normFolder != "" {
-		key = fmt.Sprintf("%s%s%s-%s", normPrefix, normFolder, id, sanitized)
+		key = fmt.Sprintf("%s%s%s", normPrefix, normFolder, sanitized)
 	} else {
 		t := now.UTC()
-		key = fmt.Sprintf("%s%04d/%02d/%s-%s", normPrefix, t.Year(), t.Month(), id, sanitized)
+		key = fmt.Sprintf("%s%04d/%02d/%s", normPrefix, t.Year(), t.Month(), sanitized)
 	}
 	if err := ValidateKey(normPrefix, key); err != nil {
 		return "", err

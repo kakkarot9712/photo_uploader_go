@@ -101,13 +101,11 @@ class UploadWorker(
         }
 
         var anyNetworkFailure = false
-        var deferredRemoteSync = false
 
         try {
             val chunks = validQueued.chunked(maxBatchSize)
-            for ((chunkIndex, initialChunk) in chunks.withIndex()) {
+            for (initialChunk in chunks) {
                 if (isStopped) throw CancellationException("Worker stopped")
-                val isLastChunk = chunkIndex == chunks.lastIndex
 
                 var chunk = initialChunk
                 val now = System.currentTimeMillis()
@@ -146,7 +144,28 @@ class UploadWorker(
                 val itemById = HashMap<String, UploadQueueEntity>(chunk.size)
                 val presignedByItemId = HashMap<String, PresignedFile>(chunk.size)
                 val isLocalByItemId = HashMap<String, Boolean>(chunk.size)
+                val skippedItems = mutableListOf<UploadQueueEntity>()
                 chunk.zip(createdBatch.files).forEach { (item, presigned) ->
+                    if (presigned.skipped) {
+                        val completedSoFar = doneCount.incrementAndGet()
+                        dao.updateProgress(item.id, item.size, System.currentTimeMillis())
+                        dao.markVerificationResult(
+                            id = item.id,
+                            state = UploadState.COMPLETED,
+                            error = null,
+                            gallerySyncError = null,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                        skippedItems.add(item)
+                        setForegroundSafely(
+                            createForegroundInfo(
+                                completedSoFar,
+                                totalCount,
+                                "Skipped duplicate ($completedSoFar/$totalCount)",
+                            ),
+                        )
+                        return@forEach
+                    }
                     val isLocalItem = batchMode == "local" || presigned.uploadMode == "local"
                     val targetUrl = if (isLocalItem) presigned.localUploadUrl.orEmpty() else presigned.uploadUrl
                     val headersJson = json.encodeToString(presigned.headers)
@@ -179,7 +198,7 @@ class UploadWorker(
                 val lock = Any()
 
                 coroutineScope {
-                    chunk.map { origItem ->
+                    chunk.filter { it.id in itemById }.map { origItem ->
                         async(Dispatchers.IO) {
                             val item = itemById[origItem.id] ?: return@async
                             val initialPresigned = presignedByItemId[origItem.id] ?: return@async
@@ -271,18 +290,12 @@ class UploadWorker(
                 }
 
                 if (uploadedIds.isNotEmpty()) {
-                    val deferSync = !isLastChunk && !isStopped
                     try {
                         val completion = api.completeUploadBatch(
                             batchId = createdBatch.batchId,
                             uploadIds = uploadedIds,
-                            deferGallerySync = deferSync,
+                            deferGallerySync = false,
                         )
-                        if (deferSync && completion.completedCount > 0) {
-                            deferredRemoteSync = true
-                        } else if (!deferSync) {
-                            deferredRemoteSync = false
-                        }
                         val syncErr = completion.gallerySyncError?.takeIf { it.isNotBlank() }
                         val statusByUploadId = completion.items.associateBy { it.uploadId }
                         for ((itemId, presigned) in presignedByItemId) {
@@ -331,11 +344,7 @@ class UploadWorker(
                 }
             }
 
-            if (deferredRemoteSync) {
-                runCatching { api.triggerGalleryScan() }
-            }
             container.storageRepository.refresh(forceRefresh = true)
-            container.gallerySyncRepository.refresh()
             return if (anyNetworkFailure && runAttemptCount < 2) Result.retry() else Result.success()
         } catch (_: CancellationException) {
             dao.cancelAllActive(System.currentTimeMillis())

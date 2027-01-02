@@ -409,7 +409,7 @@ fun UploadScreen(
                     icon = Icons.Outlined.CloudUpload,
                     title = "Queue is empty",
                     subtitle = if (meta?.localStagingEnabled == true) {
-                        "Pick original photos from your gallery to stage locally for Immich and background R2 sync."
+                        "Pick original photos from your gallery to upload & verify in R2, then publish to local Immich storage."
                     } else {
                         "Pick original photos from your gallery to stream directly to Cloudflare R2 in the background."
                     },

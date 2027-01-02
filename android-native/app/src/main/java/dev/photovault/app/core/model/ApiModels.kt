@@ -75,7 +75,7 @@ data class UploadIdsRequest(
 
 @Serializable
 data class PresignedFile(
-    val uploadId: String,
+    val uploadId: String = "",
     val objectKey: String,
     val uploadMode: String? = null,
     val uploadUrl: String = "",
@@ -83,6 +83,8 @@ data class PresignedFile(
     val method: String = "PUT",
     val headers: Map<String, String> = emptyMap(),
     val expiresAt: String = "",
+    val skipped: Boolean = false,
+    val skipReason: String? = null,
 )
 
 @Serializable

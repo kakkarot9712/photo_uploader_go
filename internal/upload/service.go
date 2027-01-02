@@ -154,6 +154,8 @@ type PresignedFile struct {
 	Method         string            `json:"method"`
 	Headers        map[string]string `json:"headers"`
 	ExpiresAt      time.Time         `json:"expiresAt"`
+	Skipped        bool              `json:"skipped,omitempty"`
+	SkipReason     string            `json:"skipReason,omitempty"`
 }
 
 // CreateBatchResponse is returned by POST /api/v1/uploads/batches.
@@ -560,38 +562,128 @@ func (s *Service) CreateBatchWithMode(ctx context.Context, files []CreateFileReq
 		}
 	}
 
-	s.quotaMu.Lock()
-	defer s.quotaMu.Unlock()
-
 	now := s.now()
-	usage, _, err := s.getOrRefreshUsage(ctx, now)
-	if err != nil {
-		return nil, fmt.Errorf("check storage usage: %w", err)
-	}
-	reserved, err := s.store.ReservedBytes(ctx, now)
-	if err != nil {
-		return nil, fmt.Errorf("check reserved bytes: %w", err)
-	}
-	if usage.TotalBytes+reserved+batchTotal > s.cfg.MaxStorageBytes {
-		remaining := s.cfg.MaxStorageBytes - usage.TotalBytes - reserved
-		if remaining < 0 {
-			remaining = 0
+	seenBatchKeys := make(map[string]struct{}, len(normalized))
+	skipReasons := make([]string, len(normalized))
+	resolvedKeys := make([]string, len(normalized))
+	existingKeys := make([]string, len(normalized))
+	var uploadTotal int64
+
+	for i, f := range normalized {
+		objectKey, err := storage.GenerateObjectKeyInFolder(s.objectStore.Prefix(), f.Folder, f.Filename, f.ContentType, now)
+		if err != nil {
+			return nil, fmt.Errorf("generate object key: %w", err)
 		}
-		return nil, &QuotaExceededError{
-			Message: fmt.Sprintf("insufficient storage quota: need %d bytes, %d bytes remaining", batchTotal, remaining),
+		resolvedKeys[i] = objectKey
+
+		if _, dup := seenBatchKeys[objectKey]; dup {
+			skipReasons[i] = "duplicate_in_batch"
+			existingKeys[i] = objectKey
+			continue
+		}
+		seenBatchKeys[objectKey] = struct{}{}
+
+		// 1. Check live R2 for the deterministic object key.
+		if _, headErr := s.objectStore.HeadObject(ctx, objectKey); headErr == nil {
+			skipReasons[i] = "already_exists"
+			existingKeys[i] = objectKey
+			continue
+		} else if !errors.Is(headErr, storage.ErrNotFound) {
+			s.logger.Warn("duplicate check HeadObject failed; falling back to SQLite",
+				slog.String("object_key", objectKey),
+				slog.String("error", headErr.Error()),
+			)
+		}
+
+		// 2. Check SQLite for in-flight uploads or legacy UUID-prefixed completed copies in the same folder.
+		dirPrefix := ""
+		if idx := strings.LastIndexByte(objectKey, '/'); idx >= 0 {
+			dirPrefix = objectKey[:idx+1]
+		}
+		if dups, dupErr := s.store.FindDuplicateUploadItems(ctx, objectKey, dirPrefix, f.Filename); dupErr == nil {
+			for _, dup := range dups {
+				if dup.Status == store.ItemStatusPending {
+					activeLocal := dup.UploadMode == store.UploadModeLocal &&
+						(dup.LifecycleState == store.LifecycleStagedLocally ||
+							dup.LifecycleState == store.LifecycleUploadingToR2 ||
+							dup.LifecycleState == store.LifecycleUploadedToR2)
+					if activeLocal || now.Before(dup.ExpiresAt) {
+						skipReasons[i] = "already_queued"
+						existingKeys[i] = dup.ObjectKey
+						break
+					}
+					continue
+				}
+				if dup.Status == store.ItemStatusCompleted && dup.ObjectKey != objectKey {
+					if _, headErr := s.objectStore.HeadObject(ctx, dup.ObjectKey); headErr == nil {
+						skipReasons[i] = "already_exists"
+						existingKeys[i] = dup.ObjectKey
+						break
+					}
+				}
+			}
+		} else {
+			s.logger.Warn("duplicate check SQLite lookup failed",
+				slog.String("object_key", objectKey),
+				slog.String("error", dupErr.Error()),
+			)
+		}
+
+		if skipReasons[i] == "" {
+			uploadTotal += f.Size
 		}
 	}
 
 	batchID := uuid.NewString()
 	items := make([]store.UploadItem, 0, len(normalized))
 	presignedFiles := make([]PresignedFile, 0, len(normalized))
+	skippedCount := 0
 
-	for _, f := range normalized {
-		uploadID := uuid.NewString()
-		objectKey, err := storage.GenerateObjectKeyInFolder(s.objectStore.Prefix(), f.Folder, f.Filename, f.ContentType, now)
+	if uploadTotal > 0 {
+		s.quotaMu.Lock()
+		defer s.quotaMu.Unlock()
+
+		usage, _, err := s.getOrRefreshUsage(ctx, now)
 		if err != nil {
-			return nil, fmt.Errorf("generate object key: %w", err)
+			return nil, fmt.Errorf("check storage usage: %w", err)
 		}
+		reserved, err := s.store.ReservedBytes(ctx, now)
+		if err != nil {
+			return nil, fmt.Errorf("check reserved bytes: %w", err)
+		}
+		if usage.TotalBytes+reserved+uploadTotal > s.cfg.MaxStorageBytes {
+			remaining := s.cfg.MaxStorageBytes - usage.TotalBytes - reserved
+			if remaining < 0 {
+				remaining = 0
+			}
+			return nil, &QuotaExceededError{
+				Message: fmt.Sprintf("insufficient storage quota: need %d bytes, %d bytes remaining", uploadTotal, remaining),
+			}
+		}
+	}
+
+	for i, f := range normalized {
+		if skipReasons[i] != "" {
+			skippedCount++
+			key := existingKeys[i]
+			if key == "" {
+				key = resolvedKeys[i]
+			}
+			presignedFiles = append(presignedFiles, PresignedFile{
+				UploadID:   "",
+				ObjectKey:  key,
+				UploadMode: mode,
+				Method:     "PUT",
+				Headers:    map[string]string{},
+				ExpiresAt:  now,
+				Skipped:    true,
+				SkipReason: skipReasons[i],
+			})
+			continue
+		}
+
+		uploadID := uuid.NewString()
+		objectKey := resolvedKeys[i]
 
 		var (
 			uploadURL      string
@@ -645,6 +737,18 @@ func (s *Service) CreateBatchWithMode(ctx context.Context, files []CreateFileReq
 		})
 	}
 
+	if len(items) == 0 {
+		s.logger.Info("skipped duplicate upload batch",
+			slog.String("upload_mode", mode),
+			slog.Int("skipped_count", skippedCount),
+		)
+		return &CreateBatchResponse{
+			BatchID:    "",
+			UploadMode: mode,
+			Files:      presignedFiles,
+		}, nil
+	}
+
 	batch := store.UploadBatch{
 		ID:        batchID,
 		Status:    store.BatchStatusPending,
@@ -660,7 +764,8 @@ func (s *Service) CreateBatchWithMode(ctx context.Context, files []CreateFileReq
 		slog.String("batch_id", batchID),
 		slog.String("upload_mode", mode),
 		slog.Int("file_count", len(items)),
-		slog.Int64("total_bytes", batchTotal),
+		slog.Int("skipped_count", skippedCount),
+		slog.Int64("total_bytes", uploadTotal),
 	)
 
 	return &CreateBatchResponse{
@@ -707,6 +812,27 @@ func (s *Service) StageItemContent(
 	}
 	if contentType != "" && normalizeMIME(contentType) != normalizeMIME(item.ContentType) && normalizeMIME(contentType) != "application/octet-stream" {
 		return nil, &ValidationError{Message: fmt.Sprintf("content type %q does not match declared %q", contentType, item.ContentType)}
+	}
+
+	// Idempotent: if this object already exists in R2, do not stage or upload it again.
+	if info, headErr := s.objectStore.HeadObject(ctx, item.ObjectKey); headErr == nil && info != nil {
+		now := s.now()
+		actual := info.Size
+		item.ActualSize = &actual
+		item.ETag = info.ETag
+		item.Status = store.ItemStatusCompleted
+		item.LifecycleState = store.LifecycleCompleted
+		item.LocalCleanupStatus = store.CleanupStatusCompleted
+		item.ThumbnailStatus = store.ThumbnailStatusUnknown
+		item.R2VerifiedAt = &now
+		item.ErrorMsg = ""
+		item.LastErrorDetail = ""
+		item.NextAttemptAt = nil
+		item.UpdatedAt = now
+		_ = s.store.UpdateUploadItemLifecycle(ctx, *item)
+		_, _ = io.Copy(io.Discard, io.LimitReader(r, item.DeclaredSize+1))
+		views := s.toItemViews([]store.UploadItem{*item})
+		return &views[0], nil
 	}
 
 	now := s.now()

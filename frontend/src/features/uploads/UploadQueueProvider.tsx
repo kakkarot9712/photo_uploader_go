@@ -516,10 +516,22 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
           }));
 
           const uploadedMap = new Map<string, string>();
+          let skippedDupes = 0;
 
           await runWithConcurrency(paired, effectiveConcurrency, async ({ localItem, presigned }) => {
             if (cancelledAllRef.current) {
               patchItem(localItem.id, { state: 'cancelled', error: 'Cancelled' });
+              return;
+            }
+            if (presigned?.skipped) {
+              skippedDupes += 1;
+              patchItem(localItem.id, {
+                state: 'completed',
+                progress: 100,
+                uploadedBytes: localItem.size,
+                objectKey: presigned.objectKey,
+                error: undefined,
+              });
               return;
             }
             const outcome = await uploadSingleWithRefresh(
@@ -535,25 +547,16 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
             }
           });
 
-          if (uploadedMap.size > 0) {
-            const deferSync = !isFinalChunk && !cancelledAllRef.current;
-            const anyOk = await verifyUploadedChunk(batchResp.batchId, uploadedMap, deferSync);
-            if (deferSync && anyOk) {
-              deferredRemoteSync = true;
-            } else if (!deferSync) {
-              deferredRemoteSync = false;
-            }
-            refreshQueries = true;
+          if (skippedDupes > 0) {
+            showToast(
+              `Skipped ${skippedDupes} duplicate file${skippedDupes === 1 ? '' : 's'} already uploaded.`,
+              'info',
+            );
           }
-        }
 
-        // If earlier remote chunks deferred gallery sync and the last chunk had no verified items
-        // (or the user cancelled mid-queue), trigger one scan so earlier chunks are still synced.
-        if (deferredRemoteSync) {
-          try {
-            await api.triggerGalleryScan();
-          } catch {
-            // Non-fatal: gallery sync can be retried from Dashboard/Settings.
+          if (uploadedMap.size > 0 && batchResp.batchId) {
+            await verifyUploadedChunk(batchResp.batchId, uploadedMap, false);
+            refreshQueries = true;
           }
         }
 
@@ -691,6 +694,16 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
               validNew.map((it, idx) => ({ localItem: it, presigned: batchResp.files[idx] })),
               effectiveConcurrency,
               async ({ localItem, presigned }) => {
+                if (presigned?.skipped) {
+                  patchItem(localItem.id, {
+                    state: 'completed',
+                    progress: 100,
+                    uploadedBytes: localItem.size,
+                    objectKey: presigned.objectKey,
+                    error: undefined,
+                  });
+                  return;
+                }
                 const outcome = await uploadSingleWithRefresh(
                   localItem.id,
                   batchResp.batchId,
@@ -704,7 +717,7 @@ export function UploadQueueProvider({ children }: { children: ReactNode }) {
                 }
               },
             );
-            if (uploadedMap.size > 0) {
+            if (uploadedMap.size > 0 && batchResp.batchId) {
               await verifyUploadedChunk(batchResp.batchId, uploadedMap);
               refreshQueries = true;
             }

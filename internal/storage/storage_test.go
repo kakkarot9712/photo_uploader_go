@@ -50,11 +50,18 @@ func TestGenerateObjectKeyAndPrefixIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateObjectKey failed: %v", err)
 	}
-	if !strings.HasPrefix(key, "galleries/personal/2026/12/") {
-		t.Fatalf("unexpected key prefix: %q", key)
+	want := "galleries/personal/2026/12/IMG_001.jpg"
+	if key != want {
+		t.Fatalf("GenerateObjectKey = %q, want %q", key, want)
 	}
-	if !strings.HasSuffix(key, "-IMG_001.jpg") {
-		t.Fatalf("unexpected key suffix: %q", key)
+	// Must be deterministic/idempotent across repeated calls.
+	key2, err := GenerateObjectKey("galleries/personal/", "IMG_001.JPG", "image/jpeg", ts)
+	if err != nil || key2 != key {
+		t.Fatalf("expected deterministic key %q, got %q (err=%v)", key, key2, err)
+	}
+	folderKey, err := GenerateObjectKeyInFolder("galleries/personal/", "Trips/Goa", "IMG_001.JPG", "image/jpeg", ts)
+	if err != nil || folderKey != "galleries/personal/Trips/Goa/IMG_001.jpg" {
+		t.Fatalf("GenerateObjectKeyInFolder = %q (err=%v)", folderKey, err)
 	}
 
 	// Ensure keys outside prefix are rejected.
@@ -303,7 +310,7 @@ func TestGenerateObjectKeyInFolder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateObjectKeyInFolder failed: %v", err)
 	}
-	if !strings.HasPrefix(key, "Trips/Goa/") || !strings.HasSuffix(key, "-IMG_001.jpg") {
+	if key != "Trips/Goa/IMG_001.jpg" {
 		t.Fatalf("unexpected folder key: %q", key)
 	}
 
@@ -311,7 +318,7 @@ func TestGenerateObjectKeyInFolder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateObjectKeyInFolder with base prefix failed: %v", err)
 	}
-	if !strings.HasPrefix(prefixedKey, "galleries/personal/Trips/Goa/") || !strings.HasSuffix(prefixedKey, "-beach.png") {
+	if prefixedKey != "galleries/personal/Trips/Goa/beach.png" {
 		t.Fatalf("unexpected prefixed folder key: %q", prefixedKey)
 	}
 

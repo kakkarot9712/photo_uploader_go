@@ -457,7 +457,7 @@ fun DashboardScreen(
                                     scope.launch {
                                         container.gallerySyncRepository.triggerScan()
                                             .onSuccess {
-                                                snackbarHostState.showSnackbar("Gallery scan queued.")
+                                                snackbarHostState.showSnackbar("Immich scan & album sync queued.")
                                             }
                                             .onFailure { e ->
                                                 snackbarHostState.showSnackbar(e.message ?: "Scan failed.")
@@ -475,7 +475,7 @@ fun DashboardScreen(
                                     Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                 }
-                                Text("Trigger scan")
+                                Text("Scan & sync albums", maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             if (immichUrl.isNotBlank()) {
                                 OutlinedButton(
@@ -756,8 +756,14 @@ fun DashboardScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "Pending: ${st.pendingFiles} • Processing: ${st.processingFiles} • Cleanup pending: ${st.cleanupPendingFiles}" +
-                                    if (st.retainedFiles > 0L) " • Retained: ${st.retainedFiles}" else "",
+                                text = "Uploading to R2: ${st.pendingFiles} • Ready to flush: ${st.cleanupPendingFiles}" +
+                                    if (st.tempFiles > 0L) " • Temp: ${st.tempFiles}" else "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Files move into local staging only after R2 verification and stay here until you flush manually.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -852,7 +858,7 @@ fun DashboardScreen(
     if (confirmFlushStaging) {
         ConfirmDeleteDialog(
             title = "Flush local staging?",
-            message = "Removes inactive temp files and local staged copies that pass live R2 verification. Photos not yet verified in R2 stay safely on disk.",
+            message = "Removes orphaned inactive temp files (protecting pending R2 uploads) and deletes local staged copies that pass live R2 verification. Files not yet verified in R2 stay safely on disk.",
             confirmLabel = "Flush verified",
             onDismiss = { if (!flushingStaging) confirmFlushStaging = false },
             onConfirm = {

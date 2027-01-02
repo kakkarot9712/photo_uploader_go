@@ -729,6 +729,63 @@ LIMIT ?`
 	return items, rows.Err()
 }
 
+// FindDuplicateUploadItems returns active or completed upload items matching either
+// the exact deterministic objectKey or the same original_filename within the exact
+// same folder (supports legacy UUID-prefixed uploads created before deterministic keys).
+func (s *Store) FindDuplicateUploadItems(ctx context.Context, objectKey, folderPrefix, originalFilename string) ([]UploadItem, error) {
+	likePattern := escapeLikePattern(folderPrefix) + "%"
+	query := `
+SELECT ` + uploadItemSelectCols + `
+FROM upload_items
+WHERE status IN (?, ?)
+  AND (
+    object_key = ?
+    OR (original_filename = ? AND object_key LIKE ? ESCAPE '\')
+  )
+ORDER BY CASE WHEN status = ? THEN 0 ELSE 1 END, updated_at DESC
+LIMIT 20`
+	rows, err := s.db.QueryContext(ctx, query,
+		ItemStatusCompleted,
+		ItemStatusPending,
+		objectKey,
+		originalFilename,
+		likePattern,
+		ItemStatusCompleted,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []UploadItem
+	for rows.Next() {
+		item, err := scanUploadItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		if item.ObjectKey != objectKey {
+			// Ensure legacy match sits in the exact same directory (not a nested subfolder).
+			idx := strings.LastIndexByte(item.ObjectKey, '/')
+			itemDir := ""
+			if idx >= 0 {
+				itemDir = item.ObjectKey[:idx+1]
+			}
+			if itemDir != folderPrefix {
+				continue
+			}
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
 // ListFlushableStagedItems returns local-mode items that are verified in R2 and
 // still have a local staged copy waiting for manual flush (including COMPLETED items).
 func (s *Store) ListFlushableStagedItems(ctx context.Context, limit int) ([]UploadItem, error) {

@@ -46,6 +46,8 @@ export interface PresignedFile {
   method: string;
   headers: Record<string, string>;
   expiresAt: string;
+  skipped?: boolean;
+  skipReason?: string;
 }
 
 export interface CreateBatchResponse {
