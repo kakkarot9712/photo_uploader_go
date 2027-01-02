@@ -470,6 +470,14 @@ export function DashboardPage() {
                       <span className="font-medium">{stagingQuery.data.staging.tempFiles}</span>
                     </>
                   )}
+                  {(stagingQuery.data.staging.failedFiles ?? 0) > 0 && (
+                    <>
+                      {' • '}Failed:{' '}
+                      <span className="font-medium text-rose-600 dark:text-rose-400">
+                        {stagingQuery.data.staging.failedFiles}
+                      </span>
+                    </>
+                  )}
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Files move into local staging only after R2 verification and stay here until you flush manually.

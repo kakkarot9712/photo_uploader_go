@@ -902,7 +902,8 @@ func (s *Store) CountLifecycleSummary(ctx context.Context) (LifecycleSummary, er
 SELECT lifecycle_state, local_cleanup_status, COUNT(*), COALESCE(SUM(COALESCE(actual_size, declared_size)), 0)
 FROM upload_items
 WHERE upload_mode = ?
-GROUP BY lifecycle_state, local_cleanup_status`, UploadModeLocal)
+  AND status NOT IN (?, ?)
+GROUP BY lifecycle_state, local_cleanup_status`, UploadModeLocal, ItemStatusExpired, ItemStatusDeleted)
 	if err != nil {
 		return LifecycleSummary{}, err
 	}
@@ -923,7 +924,7 @@ GROUP BY lifecycle_state, local_cleanup_status`, UploadModeLocal)
 			sum.StagedBytes += totalBytes
 		}
 		switch state {
-		case LifecycleReceived, LifecycleStaging, LifecycleStagedLocally, LifecycleUploadingToR2, LifecycleUploadedToR2:
+		case LifecycleStagedLocally, LifecycleUploadingToR2, LifecycleUploadedToR2:
 			sum.PendingFiles += count
 		case LifecycleR2Verified, LifecycleCacheRefreshed, LifecycleImmichScanQueued, LifecycleImmichProcessing, LifecycleImmichProcessingCompleted:
 			sum.ProcessingFiles += count

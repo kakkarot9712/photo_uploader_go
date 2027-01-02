@@ -683,13 +683,14 @@ fun DashboardScreen(
                                             }
                                         },
                                         enabled = !flushingMemory,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                         modifier = Modifier.weight(1f),
                                     ) {
                                         if (flushingMemory) {
                                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                             Spacer(Modifier.width(6.dp))
                                         }
-                                        Text("Flush memory")
+                                        Text("Flush RAM", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                     }
                                     OutlinedButton(
                                         onClick = {
@@ -712,9 +713,10 @@ fun DashboardScreen(
                                             }
                                         },
                                         enabled = !flushingMemory,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                         modifier = Modifier.weight(1f),
                                     ) {
-                                        Text("Flush + rclone")
+                                        Text("RAM + rclone", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                             }
@@ -758,7 +760,8 @@ fun DashboardScreen(
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 text = "Uploading to R2: ${st.pendingFiles} • Ready to flush: ${st.cleanupPendingFiles}" +
-                                    if (st.tempFiles > 0L) " • Temp: ${st.tempFiles}" else "",
+                                    (if (st.tempFiles > 0L) " • Temp: ${st.tempFiles}" else "") +
+                                    (if (st.failedFiles > 0L) " • Failed: ${st.failedFiles}" else ""),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -801,24 +804,26 @@ fun DashboardScreen(
                                         }
                                     },
                                     enabled = !verifyingStaging && !flushingStaging,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     if (verifyingStaging) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                         Spacer(Modifier.width(6.dp))
                                     }
-                                    Text("Verify staging", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("Verify R2", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                                 OutlinedButton(
                                     onClick = { confirmFlushStaging = true },
                                     enabled = !flushingStaging && !verifyingStaging,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                                     modifier = Modifier.weight(1f),
                                 ) {
                                     if (flushingStaging) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                         Spacer(Modifier.width(6.dp))
                                     }
-                                    Text("Flush staging", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("Flush staging", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
